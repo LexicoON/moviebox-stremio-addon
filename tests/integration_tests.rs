@@ -672,6 +672,15 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
                     );
                     let _ = sock.write_all(hdr.as_bytes()).await;
                     let _ = sock.write_all(seg).await;
+                } else if path == "/dash/decl.mpd" {
+                    // Real MovieBox MPDs start with an XML declaration and carry no BaseURL.
+                    let mpd = "<?xml version=\"1.0\" encoding=\"utf-8\"?><MPD profiles=\"urn:mpeg:dash:profile:isoff-live:2011\" type=\"static\"><Period id=\"0\"><AdaptationSet id=\"0\"><Representation id=\"1\"><SegmentTemplate media=\"chunk-$Number%05d$.m4s\"/></Representation></AdaptationSet></Period></MPD>";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        mpd.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(mpd.as_bytes()).await;
                 } else {
                     let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
                 }
@@ -897,6 +906,55 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
     assert_eq!(
         r_seg.into_body().collect().await.unwrap().to_bytes().as_ref(),
         b"DASH_SEG_1_PAYLOAD"
+    );
+
+    // 5b. DASH MPD that starts with an XML declaration and has no BaseURL must still get
+    // the signed BaseURL injected right after the <MPD ...> tag (real MovieBox layout).
+    let decl_id = "play_mock_dash_decl";
+    state.cache.register_target(moviebox_stremio_addon::cache::RegisteredTarget {
+        id: decl_id.to_string(),
+        upstream_url: format!("http://{upstream_addr}/dash/decl.mpd"),
+        allowed_host: upstream_addr.ip().to_string(),
+        referer: Some("https://sportslive.wine".to_string()),
+        origin: None,
+        user_agent: Some("TestAgent/1.0".to_string()),
+        cookie: Some("cf_sig=ok".to_string()),
+        mime_type: "application/dash+xml".to_string(),
+        filename: None,
+        is_dash: true,
+        is_hls: false,
+        media_key: None,
+        season: None,
+        episode: None,
+        expires_at: now_unix_secs() + 3600,
+        known_size: None,
+    });
+    let decl_token = state.hub.signer.sign(TokenKind::Play, decl_id, 3600);
+    let r_decl = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/play/{decl_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_decl.status(), StatusCode::OK);
+    let decl_str = String::from_utf8(r_decl.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let decl_base = decl_str
+        .split("<BaseURL>")
+        .nth(1)
+        .unwrap_or_else(|| panic!("BaseURL missing in declaration MPD: {decl_str}"))
+        .split("</BaseURL>")
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(decl_base.contains("/dash/"), "unexpected BaseURL: {decl_base}");
+    assert!(!decl_base.contains(&format!("http://{upstream_addr}")));
+    assert!(
+        decl_str.find("<BaseURL>").unwrap() < decl_str.find("<Period").unwrap(),
+        "BaseURL must be injected at MPD level before Period"
     );
 
     let r_traversal = router

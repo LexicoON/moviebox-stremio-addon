@@ -790,8 +790,12 @@ impl ProxyManager {
             "<BaseURL>{}/dash/{tok}/</BaseURL>",
             public_base.trim_end_matches('/')
         );
-        if let Some(pos) = mpd.find('>') {
-            if mpd[..pos].contains("<MPD") {
+        // Inject a BaseURL right after the `<MPD ...>` opening tag. The document usually
+        // starts with an XML declaration (`<?xml version="1.0"?>`) whose `>` comes first, so
+        // locate the `<MPD` tag explicitly instead of using the first `>` in the document.
+        if let Some(mpd_pos) = mpd.find("<MPD") {
+            if let Some(rel_end) = mpd[mpd_pos..].find('>') {
+                let pos = mpd_pos + rel_end;
                 let mut res = String::with_capacity(mpd.len() + injected.len() + 4);
                 res.push_str(&mpd[..=pos]);
                 res.push_str(&injected);

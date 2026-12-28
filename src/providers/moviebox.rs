@@ -924,7 +924,13 @@ impl MovieBoxClient {
                     height,
                     file_size,
                     filename: None,
-                    referer: Some(MOVIEBOX_REFERER.to_string()),
+                    // The MovieBox CDN (bcdn4/bcdn7) answers 429 when a Referer is sent on
+                    // direct MP4 URLs; DASH manifests on sbcdn7 still need it.
+                    referer: if is_dash {
+                        Some(MOVIEBOX_REFERER.to_string())
+                    } else {
+                        None
+                    },
                     origin: None,
                     user_agent: Some(MOVIEBOX_USER_AGENT.to_string()),
                     cookie: sign_cookie.clone(),
