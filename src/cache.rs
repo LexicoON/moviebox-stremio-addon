@@ -88,6 +88,9 @@ pub struct ResolvedStream {
     pub cdn_rank: i32,
     #[serde(default)]
     pub known_size: Option<u64>,
+    /// Extra upstream request headers required by some CDNs (e.g. vimeos `X-XVS-Playback`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +135,8 @@ pub struct RegisteredTarget {
     pub expires_at: u64,
     #[serde(default)]
     pub known_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_headers: Vec<(String, String)>,
 }
 
 const STREAM_RAM_BYPASS_TTL_SECS: u64 = 15 * 60;

@@ -587,6 +587,13 @@ impl ProxyManager {
         parent: &RegisteredTarget,
         public_base: &str,
     ) -> String {
+        let pinned;
+        let playlist = if self.config.force_max_quality {
+            pinned = pin_hls_highest_variant(playlist);
+            pinned.as_str()
+        } else {
+            playlist
+        };
         let Ok(base_url) = Url::parse(&parent.upstream_url) else {
             return playlist.to_string();
         };
@@ -644,8 +651,7 @@ impl ProxyManager {
                 season: parent.season,
                 episode: parent.episode,
                 expires_at: parent.expires_at,
-                known_size: None,
-            });
+                known_size: None, extra_headers: parent.extra_headers.clone(), });
             let tok = self
                 .signer
                 .sign(TokenKind::HlsAsset, &asset_id, self.config.stream_token_ttl_secs);
@@ -749,8 +755,7 @@ impl ProxyManager {
                 season: parent.season,
                 episode: parent.episode,
                 expires_at: parent.expires_at,
-                known_size: None,
-            });
+                known_size: None, extra_headers: parent.extra_headers.clone(), });
             let tok = self
                 .signer
                 .sign(TokenKind::DashAsset, &asset_id, self.config.stream_token_ttl_secs);
@@ -781,8 +786,7 @@ impl ProxyManager {
             season: parent.season,
             episode: parent.episode,
             expires_at: parent.expires_at,
-            known_size: None,
-        });
+            known_size: None, extra_headers: parent.extra_headers.clone(), });
         let tok = self
             .signer
             .sign(TokenKind::DashAsset, &asset_id, self.config.stream_token_ttl_secs);
@@ -1626,6 +1630,18 @@ fn apply_upstream_headers(
             req = req.header(header::COOKIE, cookie);
         }
     }
+    // Provider-specific extra headers (e.g. vimeos X-XVS-Playback grant, Accept-Language).
+    for (name, value) in &target.extra_headers {
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(value),
+        ) {
+            req = req.header(hn, hv);
+        }
+    }
     req
 }
 
@@ -1746,4 +1762,105 @@ pub fn cors_preflight_response() -> Response {
         )
         .body(Body::empty())
         .unwrap()
+}
+
+/// Pins an HLS master playlist to its highest-quality variant (largest RESOLUTION height, then
+/// largest BANDWIDTH) so players cannot ABR-downgrade mid-stream (e.g. 1080p -> 360p).
+/// Media playlists (no `#EXT-X-STREAM-INF`) and alternate `#EXT-X-MEDIA` renditions are untouched.
+pub fn pin_hls_highest_variant(playlist: &str) -> String {
+    if !playlist.contains("#EXT-X-STREAM-INF") {
+        return playlist.to_string();
+    }
+    let lines: Vec<&str> = playlist.lines().collect();
+    let mut variants: Vec<(usize, usize, u64, u64)> = Vec::new(); // (inf_idx, uri_idx, bandwidth, height)
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if trimmed.starts_with("#EXT-X-STREAM-INF") {
+            let mut j = i + 1;
+            while j < lines.len()
+                && (lines[j].trim().is_empty() || lines[j].trim_start().starts_with('#'))
+            {
+                j += 1;
+            }
+            if j < lines.len() {
+                let bw = parse_hls_attr(trimmed, "BANDWIDTH")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let height = parse_hls_attr(trimmed, "RESOLUTION")
+                    .map(|r| {
+                        r.to_ascii_lowercase()
+                            .split_once('x')
+                            .and_then(|(_, h)| h.trim().parse::<u64>().ok())
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                variants.push((i, j, bw, height));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if variants.len() <= 1 {
+        return playlist.to_string();
+    }
+    let best_idx = variants
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (_, _, bw, h))| (*h, *bw))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let (best_inf, best_uri, _, _) = variants[best_idx];
+
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    for (n, line) in lines.iter().enumerate() {
+        let in_variant_uri = variants.iter().any(|(inf, uri, _, _)| n == *uri && *inf != best_inf);
+        if n == best_uri || n == best_inf {
+            out.push(line);
+        } else if in_variant_uri {
+            continue;
+        } else if variants.iter().any(|(inf, _, _, _)| n == *inf) {
+            continue;
+        } else {
+            out.push(line);
+        }
+    }
+    let mut result = out.join("\n");
+    result.push('\n');
+    result
+}
+
+fn parse_hls_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=");
+    let pos = line.find(&needle)?;
+    let rest = &line[pos + needle.len()..];
+    let end = rest.find(',').unwrap_or(rest.len());
+    Some(rest[..end].trim().trim_matches('"'))
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::pin_hls_highest_variant;
+
+    #[test]
+    fn pins_to_highest_resolution_then_bandwidth() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nhd/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\nmid/index.m3u8\n";
+        let pinned = pin_hls_highest_variant(master);
+        assert!(pinned.contains("hd/index.m3u8"));
+        assert!(!pinned.contains("low/index.m3u8"));
+        assert!(!pinned.contains("mid/index.m3u8"));
+        assert!(pinned.starts_with("#EXTM3U"));
+        assert_eq!(pinned.matches("#EXT-X-STREAM-INF").count(), 1);
+    }
+
+    #[test]
+    fn keeps_media_lines_and_media_playlists_untouched() {
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"es\",URI=\"audio_es.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,AUDIO=\"a\"\nv1.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1900000,RESOLUTION=1920x1080,AUDIO=\"a\"\nv2.m3u8\n";
+        let pinned = pin_hls_highest_variant(master);
+        assert!(pinned.contains("#EXT-X-MEDIA:TYPE=AUDIO"));
+        assert!(pinned.contains("v2.m3u8") && !pinned.contains("v1.m3u8"));
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg1.ts\n";
+        assert_eq!(pin_hls_highest_variant(media), media);
+    }
 }

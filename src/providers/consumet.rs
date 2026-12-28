@@ -350,8 +350,7 @@ impl ConsumetClient {
                 is_dash: false,
                 is_hls,
                 cdn_rank: if is_dub { 99 } else { 94 },
-                known_size: None,
-            });
+                known_size: None, extra_headers: Vec::new(), });
         }
 
         for sub in resp.subtitles {

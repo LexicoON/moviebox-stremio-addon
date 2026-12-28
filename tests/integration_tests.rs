@@ -236,8 +236,7 @@ fn test_global_english_first_ranking_and_subtitle_sorting() {
             is_dash: false,
             is_hls: false,
             cdn_rank: 95,
-            known_size: None,
-        }
+            known_size: None, extra_headers: Vec::new(), }
     };
 
     let s_en = mk("MovieBox", "English", false, false, 1080, "H.264");
@@ -715,8 +714,7 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
         season: None,
         episode: None,
         expires_at: now_unix_secs() + 3600,
-        known_size: None,
-    });
+        known_size: None, extra_headers: Vec::new(), });
     let play_token = state.hub.signer.sign(TokenKind::Play, mp4_target_id, 3600);
 
     // 1. Invalid / Tampered / Expired / Wrong-Kind token rejection (401/403)
@@ -865,8 +863,7 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
         season: None,
         episode: None,
         expires_at: now_unix_secs() + 3600,
-        known_size: None,
-    });
+        known_size: None, extra_headers: Vec::new(), });
     let dash_token = state.hub.signer.sign(TokenKind::Play, dash_id, 3600);
     let r_mpd = router
         .clone()
@@ -927,8 +924,7 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
         season: None,
         episode: None,
         expires_at: now_unix_secs() + 3600,
-        known_size: None,
-    });
+        known_size: None, extra_headers: Vec::new(), });
     let decl_token = state.hub.signer.sign(TokenKind::Play, decl_id, 3600);
     let r_decl = router
         .clone()
@@ -1049,8 +1045,7 @@ async fn test_hedged_host_pool_failover_and_idle_reap() {
         season: None,
         episode: None,
         expires_at: now_unix_secs() + 300,
-        known_size: None,
-    });
+        known_size: None, extra_headers: Vec::new(), });
     let tok = signer.sign(TokenKind::Play, "reap_t1", 300);
     let resp = proxy
         .handle_play(Method::HEAD, &tok, &HeaderMap::new(), "http://127.0.0.1:7000")
@@ -1151,8 +1146,7 @@ async fn test_zero_rtt_known_size_and_concurrent_probe_coalescing() {
         season: None,
         episode: None,
         expires_at: now_unix_secs() + 600,
-        known_size: Some(128 * 1024),
-    });
+        known_size: Some(128 * 1024), extra_headers: Vec::new(), });
     let tok = state.hub.signer.sign(TokenKind::Play, tid, 600);
 
     let (r1, r2, r3) = tokio::join!(
@@ -1528,8 +1522,7 @@ async fn test_phase1_phase3_zero_copy_hls_ephemeral_ram_and_metrics() {
         season: None,
         episode: None,
         expires_at: now_unix_secs() + 600,
-        known_size: None,
-    });
+        known_size: None, extra_headers: Vec::new(), });
     let tok = state.hub.signer.sign(TokenKind::Play, master_id, 600);
 
     // 1. Concurrent playlist fetches coalesce into a single upstream request
@@ -1851,8 +1844,7 @@ async fn test_phase2_new_provider_parsers_and_consumet() {
         is_dash: false,
         is_hls: true,
         cdn_rank: 115,
-        known_size: None,
-    };
+        known_size: None, extra_headers: Vec::new(), };
     let mut mb_stream = mr_stream.clone();
     mb_stream.provider = "MovieBox".to_string();
     mb_stream.cdn_rank = 95;
@@ -1996,8 +1988,7 @@ async fn test_aniwatch_superembed_smashystream_and_direct_link_mode() {
             is_dash,
             is_hls: url.ends_with(".m3u8"),
             cdn_rank: 95,
-            known_size: None,
-        }
+            known_size: None, extra_headers: Vec::new(), }
     };
     let s_open = mk_stream("https://open-cdn.example/movie.mp4", None, None, None, false);
     let s_ref = mk_stream("https://locked.example/movie.m3u8", Some("https://site.example/"), None, None, false);
@@ -2324,8 +2315,7 @@ fn test_sanitize_media_url_workers_rank_dramachi_match_and_not_web_ready() {
         is_dash: false,
         is_hls: false,
         cdn_rank: 84,
-        known_size: None,
-    };
+        known_size: None, extra_headers: Vec::new(), };
 
     let mp4_aac = format_stremio_stream(&mk("MP4", "H.264", "AAC"), "https://x/a.mp4".into(), true);
     assert_eq!(mp4_aac.behavior_hints.as_ref().unwrap().not_web_ready, None);
@@ -2557,8 +2547,7 @@ async fn test_swr_single_dramachi_title_fetch_and_direct_mode_prewarm() {
             is_dash: false,
             is_hls: false,
             cdn_rank: 88,
-            known_size: None,
-        }],
+            known_size: None, extra_headers: Vec::new(), }],
         subtitles: Vec::new(),
         expires_at: now_unix_secs().saturating_sub(120),
     };
@@ -2628,8 +2617,7 @@ fn test_canonical_audio_labels_and_aio_filename_hint() {
         is_dash: fmt == "DASH",
         is_hls: false,
         cdn_rank: 95,
-        known_size: None,
-    };
+        known_size: None, extra_headers: Vec::new(), };
 
     // Series: SxxExx + resolution + codec + Latino language token
     let ep = format_stremio_stream_for_content(

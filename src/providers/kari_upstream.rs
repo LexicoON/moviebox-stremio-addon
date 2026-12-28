@@ -264,8 +264,7 @@ impl KariUpstreamClient {
                                 is_dash: false,
                                 is_hls,
                                 cdn_rank: if is_en { 98 } else { 90 },
-                                known_size: None,
-                            });
+                                known_size: None, extra_headers: Vec::new(), });
                         }
                     }
 
@@ -507,8 +506,7 @@ impl KariUpstreamClient {
                     is_dash: false,
                     is_hls,
                     cdn_rank: if audio_label == "English" { 97 } else { 88 },
-                    known_size: None,
-                });
+                    known_size: None, extra_headers: Vec::new(), });
             }
         }
 
