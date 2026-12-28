@@ -2619,6 +2619,23 @@ fn test_canonical_audio_labels_and_aio_filename_hint() {
     let fname = orig.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
     assert_eq!(fname, "Oppenheimer.2023.480p.HEVC-MB.mkv");
 
+    // Legacy cached bundles may still carry raw MovieBox dub labels like "esla dub":
+    // the formatter must canonicalize them as if they came normalized.
+    let legacy = format_stremio_stream_for_content(
+        &mk("esla dub", 360, "h264", "MP4"),
+        "https://x/play/legacy".into(),
+        false,
+        "series",
+        "tt0460681",
+        Some(1),
+        Some(19),
+        Some("Supernatural"),
+        Some(2005),
+    );
+    let lf = legacy.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
+    assert_eq!(lf, "Supernatural.S01E19.360p.h264.Latino-MB.mp4");
+    assert!(legacy.name.contains("Latino"), "legacy esla dub badge: {}", legacy.name);
+
     // Without a title hint it must fall back to the provider filename / none
     let no_hint = format_stremio_stream_for_content(
         &mk("Latino", 1080, "hevc", "DASH"),

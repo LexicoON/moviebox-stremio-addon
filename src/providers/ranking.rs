@@ -137,6 +137,7 @@ pub fn is_latino_stream(stream: &ResolvedStream) -> bool {
         || combined.contains("latam")
         || combined.contains("es-la")
         || combined.contains("es_la")
+        || combined.contains("esla")
 }
 
 pub fn is_spanish_stream(stream: &ResolvedStream) -> bool {
@@ -403,7 +404,7 @@ fn language_token(label: &str) -> Option<String> {
     if lower.contains("spanish") && lower.contains("sub") {
         return Some("Spanish.sub".to_string());
     }
-    if lower.starts_with("latino") {
+    if lower.starts_with("latino") || lower.starts_with("esla") || lower.contains("latam") {
         return Some("Latino".to_string());
     }
     if lower.starts_with("spanish") {
