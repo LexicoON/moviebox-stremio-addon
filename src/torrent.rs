@@ -22,6 +22,7 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use dashmap::DashMap;
+use futures_util::StreamExt;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
     AddTorrent, AddTorrentOptions, Api, DhtSessionConfig, ListenerMode, ListenerOptions,
@@ -115,6 +116,32 @@ impl MagnetLink {
 
 pub fn is_magnet_url(raw: &str) -> bool {
     raw.trim().to_ascii_lowercase().starts_with("magnet:?")
+}
+
+/// Canonical magnet URL that librqbit accepts: re-encodes `xt=urn:btih:` as a 40-char hex hash
+/// (librqbit's Magnet::parse rejects base32 btih, common on HackTorrent), keeps `dn`/`tr` and
+/// percent-encodes values so `Url::parse` never chokes on spaces.
+pub fn engine_magnet_url(raw: &str) -> Option<String> {
+    let parsed = MagnetLink::parse(raw)?;
+    let mut params: Vec<String> = Vec::new();
+    if let Some(v1) = &parsed.info_hash_v1 {
+        params.push(format!("xt=urn:btih:{v1}"));
+    }
+    if let Some(v2) = &parsed.info_hash_v2 {
+        params.push(format!("xt=urn:btmh:1220{v2}"));
+    }
+    if let Some(dn) = &parsed.display_name {
+        let enc: String = url::form_urlencoded::byte_serialize(dn.as_bytes()).collect();
+        params.push(format!("dn={enc}"));
+    }
+    for tr in &parsed.trackers {
+        let enc: String = url::form_urlencoded::byte_serialize(tr.as_bytes()).collect();
+        params.push(format!("tr={enc}"));
+    }
+    if params.is_empty() {
+        return None;
+    }
+    Some(format!("magnet:?{}", params.join("&")))
 }
 
 fn normalize_btih(raw: &str) -> Option<String> {
@@ -427,8 +454,10 @@ impl TorrentManager {
                     overwrite: true,
                     ..Default::default()
                 };
+                let engine_url = engine_magnet_url(&target.upstream_url)
+                    .unwrap_or_else(|| target.upstream_url.clone());
                 let add_fut = session.add_torrent(
-                    AddTorrent::from_url(target.upstream_url.clone()),
+                    AddTorrent::from_url(engine_url),
                     Some(add_opts),
                 );
                 match tokio::time::timeout(METADATA_TIMEOUT, add_fut).await {
@@ -568,8 +597,32 @@ impl TorrentManager {
             "Torrent stream {key} file={} ({}) range={start}-{end}/{total}",
             selected.index, selected.name
         );
-        let limited = stream.take(content_len);
-        let body = Body::from_stream(ReaderStream::with_capacity(limited, 64 * 1024));
+        let mut limited = stream.take(content_len);
+        // Stall guard: without peers librqbit waits forever for the first piece; fail fast with
+        // 504 (35 s) instead of leaving the player spinning on an empty 206 response.
+        const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(35);
+        let mut first = vec![0u8; 64 * 1024];
+        let first_n = match tokio::time::timeout(FIRST_CHUNK_TIMEOUT, limited.read(&mut first)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                warn!("Torrent stream first read failed for {key}: {e}");
+                return torrent_error(StatusCode::BAD_GATEWAY, "Torrent stream read error");
+            }
+            Err(_) => {
+                warn!("Torrent stream stalled (no peers/data in 35s) for {key}");
+                return torrent_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Torrent has no available peers right now",
+                );
+            }
+        };
+        let tail = ReaderStream::with_capacity(limited, 64 * 1024);
+        let body = Body::from_stream(
+            futures_util::stream::iter(std::iter::once(Ok::<bytes::Bytes, std::io::Error>(
+                bytes::Bytes::copy_from_slice(&first[..first_n]),
+            )))
+            .chain(tail),
+        );
         builder.body(body).unwrap()
     }
 
@@ -672,6 +725,21 @@ impl TorrentManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_magnet_normalizes_base32_btih_to_hex() {
+        // HackTorrent hands base32 btih; librqbit only parses 40-char hex.
+        let raw = "magnet:?xt=urn:btih:v5x2b6qkkf4sdi4mhhhixodqjx4mbgrn&dn=El+caballero+oscuro+%28DVDRip%29&tr=http://tpb.tracker.thepiratebay.org:80/announce";
+        let norm = engine_magnet_url(raw).expect("normalized");
+        assert!(norm.starts_with("magnet:?xt=urn:btih:af6fa0fa0a517921a38c39ce8bb8704df8c09a2d"), "got {norm}");
+        assert!(norm.contains("&tr="), "keeps tracker: {norm}");
+        assert!(norm.contains("&dn="), "keeps display name: {norm}");
+        assert!(!norm.contains("v5x2b6qkkf4sdi4mhhhixodqjx4mbgrn"));
+        // hex input stays hex
+        let hex = "magnet:?xt=urn:btih:452A779504892333BCE4270819A5910653292C16";
+        assert!(engine_magnet_url(hex).unwrap().contains("452a779504892333bce4270819a5910653292c16"));
+        assert!(engine_magnet_url("not a magnet").is_none());
+    }
 
     #[test]
     fn parses_v1_hex_magnet_with_name_and_trackers() {
