@@ -262,6 +262,9 @@ impl ProviderHub {
         base_url: &str,
     ) -> Result<(Vec<StremioStream>, bool, Option<String>)> {
         let (bundle, cache_hit) = self.resolve_bundle_swr(content).await?;
+        let meta_hint = self.cache.get_imdb_meta(&content.imdb_id, u64::MAX);
+        let title_hint = meta_hint.as_ref().map(|m| m.title.clone());
+        let year_hint = meta_hint.as_ref().and_then(|m| m.year);
         let ranked = filter_preferred_hindi_streams(
             rank_streams_with_cap(
                 bundle.streams,
@@ -288,6 +291,8 @@ impl ProviderHub {
                     &content.imdb_id,
                     content.season,
                     content.episode,
+                    title_hint.as_deref(),
+                    year_hint,
                 ));
             } else {
                 let (target_id, play_url) = self.register_and_sign_stream(&stream, content, base_url);
@@ -302,6 +307,8 @@ impl ProviderHub {
                     &content.imdb_id,
                     content.season,
                     content.episode,
+                    title_hint.as_deref(),
+                    year_hint,
                 ));
             }
         }

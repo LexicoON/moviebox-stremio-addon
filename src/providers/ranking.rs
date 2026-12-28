@@ -68,7 +68,7 @@ pub fn classify_audio_tier(stream: &ResolvedStream) -> AudioTier {
         || has_token(&["hindi", "hin", "hi", "tamil", "tam", "telugu", "tel"]);
     let is_original = has_token(&[
         "japanese", "jpn", "ja", "spanish", "spa", "es", "french", "fre", "fr", "korean", "kor",
-        "ko", "original", "sub",
+        "ko", "original", "sub", "latino", "latam",
     ]);
 
     if is_english_confirmed {
@@ -320,12 +320,175 @@ pub fn sort_subtitles_english_first(mut subs: Vec<StremioSubtitle>) -> Vec<Strem
     subs
 }
 
+/// Normalizes raw provider dub labels into canonical labels that both the
+/// built-in ranking (Latino/Spanish boost) and external aggregators like
+/// AIOStreams can recognize. Observed MovieBox dub `lanName` values:
+/// "Original Audio", "Spanish sub", "esla dub" (Spanish-LA dub).
+pub fn canonical_audio_label(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return "Unknown".to_string();
+    }
+    let has = |needle: &str| lower.contains(needle);
+    if has("esla") || has("latino") || has("latam") || has("es-la") || has("es_la") || has("es-419") {
+        return "Latino".to_string();
+    }
+    if has("spanish") && has("sub") {
+        return "Spanish sub".to_string();
+    }
+    if has("espa") || has("castellano") || has("es-es") || has("es_es") || has("spanish") || has("spa") {
+        return "Spanish".to_string();
+    }
+    if has("original") {
+        return "Original".to_string();
+    }
+    if has("hindi") {
+        return "Hindi".to_string();
+    }
+    if has("multi") {
+        return "Multi Audio".to_string();
+    }
+    if has("dual") {
+        return "Dual Audio".to_string();
+    }
+    if has("english") || has("inglés") || has("ingles") {
+        return "English".to_string();
+    }
+    if has("japanese") || has("japon") || has("jpn") {
+        return "Japanese".to_string();
+    }
+    raw.trim().to_string()
+}
+
+fn sanitize_title_for_filename(title: &str) -> String {
+    let mapped: String = title
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '.' })
+        .collect();
+    mapped
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn codec_token(codec: &str) -> String {
+    let lower = codec.to_ascii_lowercase().replace(['.', ' ', '-'], "");
+    match lower.as_str() {
+        "h264" | "avc" | "x264" => "h264".to_string(),
+        "hevc" | "h265" | "x265" => "HEVC".to_string(),
+        "av1" => "AV1".to_string(),
+        "" => String::new(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn language_token(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "original"
+        || lower == "original audio"
+        || lower == "unknown"
+        || lower.contains("multi / unknown")
+        || lower == "multi audio/unknown"
+    {
+        if lower.contains("multi") {
+            return Some("Multi.Audio".to_string());
+        }
+        return None;
+    }
+    if lower.contains("spanish") && lower.contains("sub") {
+        return Some("Spanish.sub".to_string());
+    }
+    if lower.starts_with("latino") {
+        return Some("Latino".to_string());
+    }
+    if lower.starts_with("spanish") {
+        return Some("Spanish".to_string());
+    }
+    if lower.starts_with("english") {
+        return Some("English".to_string());
+    }
+    if lower.starts_with("multi") {
+        return Some("Multi.Audio".to_string());
+    }
+    if lower.starts_with("dual") {
+        return Some("Dual.Audio".to_string());
+    }
+    if lower.starts_with("hindi") {
+        return Some("Hindi".to_string());
+    }
+    if lower.starts_with("japanese") {
+        return Some("Japanese".to_string());
+    }
+    let token = sanitize_title_for_filename(trimmed);
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Builds an AIOStreams-friendly release-style filename hint so aggregators can
+/// parse title / year / SxxExx / resolution / codec / language from streams
+/// whose native name+description are not release-shaped (e.g. MovieBox).
+fn build_parse_hint_filename(
+    title: &str,
+    year: Option<u16>,
+    media_type: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    stream: &ResolvedStream,
+    provider_code: &str,
+) -> Option<String> {
+    let t = sanitize_title_for_filename(title);
+    if t.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = vec![t];
+    if media_type.eq_ignore_ascii_case("series") {
+        if let (Some(s), Some(e)) = (season, episode) {
+            parts.push(format!("S{:02}E{:02}", s, e));
+        }
+    } else if let Some(y) = year {
+        parts.push(y.to_string());
+    }
+    if stream.height > 0 {
+        parts.push(format!("{}p", stream.height));
+    }
+    let c = codec_token(&stream.codec);
+    if !c.is_empty() {
+        parts.push(c);
+    }
+    if let Some(lang) = language_token(&stream.audio_language) {
+        parts.push(lang);
+    }
+    let mut base = parts.join(".");
+    let group: String = provider_code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if !group.is_empty() {
+        base.push('-');
+        base.push_str(&group);
+    }
+    let ext = if stream.format.to_ascii_uppercase().contains("MP4") {
+        "mp4"
+    } else {
+        "mkv"
+    };
+    Some(format!("{base}.{ext}"))
+}
+
 pub fn format_stremio_stream(
     stream: &ResolvedStream,
     proxy_play_url: String,
     cache_hit: bool,
 ) -> StremioStream {
-    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, None)
+    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, None, None)
 }
 
 pub fn format_stremio_stream_for_content(
@@ -336,9 +499,12 @@ pub fn format_stremio_stream_for_content(
     imdb_id: &str,
     season: Option<u32>,
     episode: Option<u32>,
+    title_hint: Option<&str>,
+    year_hint: Option<u16>,
 ) -> StremioStream {
     let binge = build_binge_group(media_type, imdb_id, season, episode);
-    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, Some(binge))
+    let hint = title_hint.map(|t| (t, year_hint, media_type, season, episode));
+    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, Some(binge), hint)
 }
 
 fn format_stremio_stream_inner(
@@ -346,6 +512,7 @@ fn format_stremio_stream_inner(
     proxy_play_url: String,
     cache_hit: bool,
     explicit_binge_group: Option<String>,
+    parse_hint: Option<(&str, Option<u16>, &str, Option<u32>, Option<u32>)>,
 ) -> StremioStream {
     let res_badge = match stream.height {
         2160.. => "4K 2160p",
@@ -355,18 +522,22 @@ fn format_stremio_stream_inner(
         _ => "HD",
     };
 
-    let audio_badge = match classify_audio_tier(stream) {
-        AudioTier::English if stream.is_dual_audio => "English • Dual-Audio",
-        AudioTier::English => "English",
-        AudioTier::Original => {
-            if stream.audio_language.is_empty() {
-                "Original"
-            } else {
-                stream.audio_language.as_str()
+    let audio_badge: String = if is_latino_stream(stream) {
+        "Latino".to_string()
+    } else {
+        match classify_audio_tier(stream) {
+            AudioTier::English if stream.is_dual_audio => "English • Dual-Audio".to_string(),
+            AudioTier::English => "English".to_string(),
+            AudioTier::Original => {
+                if stream.audio_language.is_empty() {
+                    "Original".to_string()
+                } else {
+                    stream.audio_language.clone()
+                }
             }
+            AudioTier::Unknown => "Multi / Unknown".to_string(),
+            AudioTier::BannedRegional => stream.audio_language.clone(),
         }
-        AudioTier::Unknown => "Multi / Unknown",
-        AudioTier::BannedRegional => stream.audio_language.as_str(),
     };
 
     let speed_icon = if cache_hit { "⚡" } else { "▶" };
@@ -440,13 +611,17 @@ fn format_stremio_stream_inner(
         )
     });
 
+    let synthetic_filename = parse_hint.and_then(|(title, year, media_type, season, episode)| {
+        build_parse_hint_filename(title, year, media_type, season, episode, stream, short_prov)
+    });
+
     StremioStream {
         name,
         description,
         url: proxy_play_url,
         behavior_hints: Some(StremioBehaviorHints {
             binge_group: Some(binge_group),
-            filename: stream.filename.clone(),
+            filename: synthetic_filename.or_else(|| stream.filename.clone()),
             video_size: stream.file_size,
             not_web_ready: if is_web_ready { None } else { Some(true) },
         }),

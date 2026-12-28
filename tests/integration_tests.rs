@@ -2534,3 +2534,102 @@ async fn test_swr_single_dramachi_title_fetch_and_direct_mode_prewarm() {
     drop(state);
     let _ = std::fs::remove_file(db_path);
 }
+
+#[test]
+fn test_canonical_audio_labels_and_aio_filename_hint() {
+    use moviebox_stremio_addon::providers::ranking::{
+        canonical_audio_label, format_stremio_stream_for_content,
+    };
+
+    assert_eq!(canonical_audio_label("esla dub"), "Latino");
+    assert_eq!(canonical_audio_label("Latino"), "Latino");
+    assert_eq!(canonical_audio_label("Spanish sub"), "Spanish sub");
+    assert_eq!(canonical_audio_label("Spanish dub"), "Spanish");
+    assert_eq!(canonical_audio_label("Original Audio"), "Original");
+    assert_eq!(canonical_audio_label("español latino"), "Latino");
+    assert_eq!(canonical_audio_label("Hindi dub"), "Hindi");
+    assert_eq!(canonical_audio_label("Multi Audio"), "Multi Audio");
+
+    let mk = |lang: &str, h: u32, codec: &str, fmt: &str| ResolvedStream {
+        provider: "MovieBox".to_string(),
+        url: "https://example.invalid/play/x".to_string(),
+        format: fmt.to_string(),
+        codec: codec.to_string(),
+        audio_codec: "AAC".to_string(),
+        audio_language: lang.to_string(),
+        is_hindi: false,
+        is_dual_audio: false,
+        height: h,
+        file_size: None,
+        filename: None,
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        resource_id: None,
+        is_dash: fmt == "DASH",
+        is_hls: false,
+        cdn_rank: 95,
+        known_size: None,
+    };
+
+    // Series: SxxExx + resolution + codec + Latino language token
+    let ep = format_stremio_stream_for_content(
+        &mk("Latino", 1080, "hevc", "DASH"),
+        "https://x/play/ep".into(),
+        true,
+        "series",
+        "tt0460681",
+        Some(1),
+        Some(19),
+        Some("Supernatural"),
+        Some(2005),
+    );
+    let fname = ep.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
+    assert_eq!(fname, "Supernatural.S01E19.1080p.HEVC.Latino-MB.mkv");
+    assert!(ep.name.contains("Latino"), "badge should show Latino: {}", ep.name);
+
+    // Movie: year + resolution + Spanish sub
+    let mv = format_stremio_stream_for_content(
+        &mk("Spanish sub", 480, "h264", "MP4"),
+        "https://x/play/mv".into(),
+        false,
+        "movie",
+        "tt15398776",
+        None,
+        None,
+        Some("Oppenheimer"),
+        Some(2023),
+    );
+    let fname = mv.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
+    assert_eq!(fname, "Oppenheimer.2023.480p.h264.Spanish.sub-MB.mp4");
+
+    // Original audio: no language token
+    let orig = format_stremio_stream_for_content(
+        &mk("Original", 480, "hevc", "DASH"),
+        "https://x/play/o".into(),
+        true,
+        "movie",
+        "tt15398776",
+        None,
+        None,
+        Some("Oppenheimer"),
+        Some(2023),
+    );
+    let fname = orig.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
+    assert_eq!(fname, "Oppenheimer.2023.480p.HEVC-MB.mkv");
+
+    // Without a title hint it must fall back to the provider filename / none
+    let no_hint = format_stremio_stream_for_content(
+        &mk("Latino", 1080, "hevc", "DASH"),
+        "https://x/play/n".into(),
+        true,
+        "movie",
+        "tt1",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(no_hint.behavior_hints.as_ref().unwrap().filename.is_none());
+}

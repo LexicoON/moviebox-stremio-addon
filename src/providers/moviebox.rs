@@ -677,7 +677,8 @@ impl MovieBoxClient {
 
         for dub in &matched.dubs {
             if seen_sids.insert(dub.subject_id.clone()) {
-                targets.push((dub.subject_id.clone(), dub.language.clone(), dub.is_hindi));
+                let label = crate::providers::ranking::canonical_audio_label(&dub.language);
+                targets.push((dub.subject_id.clone(), label, dub.is_hindi));
             }
         }
 
