@@ -130,6 +130,9 @@ pub struct AppConfig {
     pub hls_max_concurrent_segs: usize,
     pub soft_grace_ms: u64,
     pub provider_cooldown_secs: u64,
+    pub force_max_quality: bool,
+    pub validate_streams_live: bool,
+    pub enable_latam: bool,
     pub direct_link_mode: bool,
     pub remote_config_url: Option<String>,
     pub preferred_audio: Vec<String>,
@@ -284,6 +287,13 @@ impl AppConfig {
             .or(file_cfg.provider_cooldown_secs)
             .unwrap_or(60)
             .clamp(5, 600);
+
+        // Pin HLS playback to the highest-bandwidth variant of master playlists (no ABR downgrade).
+        let force_max_quality = parse_env_bool("FORCE_MAX_QUALITY")?.unwrap_or(true);
+        // Probe each stream URL before returning it and drop dead links (404/410/5xx/invalid HLS).
+        let validate_streams_live = parse_env_bool("VALIDATE_STREAMS_LIVE")?.unwrap_or(true);
+        // Spanish-LATAM scraper sites toggle (LATAM_DISABLED=1 turns them off).
+        let enable_latam = !parse_env_bool("LATAM_DISABLED")?.unwrap_or(false);
 
         let direct_link_mode = parse_env_bool("DIRECT_LINK_MODE")?
             .or(file_cfg.direct_link_mode)
@@ -598,6 +608,9 @@ impl AppConfig {
             hls_max_concurrent_segs,
             soft_grace_ms,
             provider_cooldown_secs,
+            force_max_quality,
+            validate_streams_live,
+            enable_latam,
             direct_link_mode,
             remote_config_url,
             preferred_audio,
@@ -672,6 +685,9 @@ impl AppConfig {
             hls_max_concurrent_segs: 4,
             soft_grace_ms: 800,
             provider_cooldown_secs: 60,
+            force_max_quality: true,
+            validate_streams_live: false,
+            enable_latam: false,
             direct_link_mode: false,
             remote_config_url: None,
             preferred_audio: vec!["en".to_string(), "original".to_string()],

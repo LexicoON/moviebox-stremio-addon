@@ -938,8 +938,7 @@ impl MovieBoxClient {
                     is_dash,
                     is_hls: false,
                     cdn_rank: 95,
-                    known_size: None,
-                });
+                    known_size: None, extra_headers: Vec::new(), });
             }
 
             if let Some(ref cookie) = sign_cookie {
@@ -965,8 +964,7 @@ impl MovieBoxClient {
                             is_dash: true,
                             is_hls: false,
                             cdn_rank: 82,
-                            known_size: None,
-                        });
+                            known_size: None, extra_headers: Vec::new(), });
                     }
                 }
             }

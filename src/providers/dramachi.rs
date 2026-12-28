@@ -280,8 +280,7 @@ impl DramachiClient {
                 is_dash: false,
                 is_hls: false,
                 cdn_rank: 88,
-                known_size: None,
-            });
+                known_size: None, extra_headers: Vec::new(), });
         }
 
         Ok(streams)

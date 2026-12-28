@@ -6,6 +6,7 @@ pub mod dramachi;
 pub mod embed_su;
 pub mod fourkhdhub;
 pub mod kari_upstream;
+pub mod latam;
 pub mod miruro;
 pub mod moviebox;
 pub mod ollyembed;
@@ -29,13 +30,14 @@ use crate::providers::dramachi::DramachiClient;
 use crate::providers::embed_su::EmbedSuClient;
 use crate::providers::fourkhdhub::FourKhdHubClient;
 use crate::providers::kari_upstream::KariUpstreamClient;
+use crate::providers::latam::LatamClient;
 use crate::providers::miruro::MiruroClient;
 use crate::providers::moviebox::MovieBoxClient;
 use crate::providers::ollyembed::OllyEmbedClient;
 use crate::providers::ranking::{
     filter_preferred_hindi_streams, format_stremio_stream_for_content, is_english_subtitle,
-    is_fast_english_1080p_hit, is_soft_grace_hit, rank_streams_with_cap,
-    sort_subtitles_english_first, StremioStream, StremioSubtitle,
+    is_fast_english_1080p_hit, is_latino_stream, is_soft_grace_hit, is_spanish_stream,
+    rank_streams_with_cap, sort_subtitles_english_first, StremioStream, StremioSubtitle,
 };
 use crate::providers::smashystream::SmashyStreamClient;
 use crate::providers::superembed::SuperEmbedClient;
@@ -85,6 +87,7 @@ pub struct ProviderHub {
     pub vidora: Arc<VidoraClient>,
     pub catflix: Arc<CatflixClient>,
     pub miruro: Arc<MiruroClient>,
+    pub latam: Arc<LatamClient>,
     prewarm_inflight: DashSet<String>,
     swr_inflight: DashSet<String>,
     bundle_locks: DashMap<String, Arc<Mutex<()>>>,
@@ -220,6 +223,7 @@ impl ProviderHub {
         ));
 
         let has_remote_cfg = config.remote_config_url.is_some();
+        let latam = Arc::new(LatamClient::new(api_client.clone(), allow_insecure));
         Self {
             config,
             cache,
@@ -241,6 +245,7 @@ impl ProviderHub {
             vidora,
             catflix,
             miruro,
+            latam,
             prewarm_inflight: DashSet::new(),
             swr_inflight: DashSet::new(),
             bundle_locks: DashMap::new(),
@@ -273,6 +278,11 @@ impl ProviderHub {
             ),
             self.config.hindi_only,
         );
+        let ranked = if self.config.validate_streams_live && !self.config.direct_link_mode {
+            crate::liveness::filter_live_streams(&self.api_client, &self.cache, ranked).await
+        } else {
+            ranked
+        };
 
         let mut out = Vec::with_capacity(ranked.len());
         let mut top_target_id: Option<String> = None;
@@ -444,6 +454,12 @@ impl ProviderHub {
         const HARD_TIMEOUT: Duration = Duration::from_secs(7);
         let t_all = Instant::now();
         let mut set: JoinSet<TaskResult> = JoinSet::new();
+        // When the user prefers Spanish/Latino audio, early-exit only arms after a longer grace so
+        // the slower LATAM scrapers get a chance to contribute (their internal deadline is 3.5s).
+        let latino_priority = self.config.preferred_audio.iter().any(|p| {
+            let pl = p.trim().to_ascii_lowercase();
+            matches!(pl.as_str(), "es" | "es-la" | "es_la" | "es-es" | "spa" | "spanish" | "latino" | "latam")
+        });
 
         // MovieBox (primary signed mobile BFF — always requires Referer/Cookie headers, so skipped in DIRECT_LINK_MODE)
         if !self.config.direct_link_mode && !self.metrics.is_provider_cooling("mb") {
@@ -513,6 +529,18 @@ impl ProviderHub {
                 let res = mr.fetch_streams_and_subs(&meta, season, episode).await;
                 let (streams, subs, err) = unpack_pair("Miruro", &meta.imdb_id, res);
                 TaskResult { name: "miruro", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Spanish-LATAM scraper sites (skipped in DIRECT_LINK_MODE: they need Referer/UA headers)
+        if !self.config.direct_link_mode && self.config.enable_latam && self.latam.is_enabled() {
+            let latam = Arc::clone(&self.latam);
+            let meta = meta.clone();
+            let content_owned = content.clone();
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let streams = latam.fetch_streams(&meta, &content_owned).await;
+                TaskResult { name: "latam", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err: None }
             });
         }
 
@@ -716,7 +744,12 @@ impl ProviderHub {
                         let eligible_for_exit = !self.config.direct_link_mode
                             || is_direct_link_safe(&s, self.config.allow_insecure_test_upstream);
                         if eligible_for_exit {
-                            if is_fast_english_1080p_hit(&s) {
+                            if latino_priority {
+                                // Any eligible hit starts the (longer) grace timer; English-only fast
+                                // aborts are disabled so LATAM scrapers are not cut short.
+                                let _ = is_latino_stream(&s) || is_spanish_stream(&s);
+                                qualified_hit = true;
+                            } else if is_fast_english_1080p_hit(&s) {
                                 fast_english_hit = true;
                                 qualified_hit = true;
                             } else if is_soft_grace_hit(&s) {
@@ -733,7 +766,11 @@ impl ProviderHub {
                         }
                     }
 
-                    let grace_dur = Duration::from_millis(self.config.soft_grace_ms);
+                    let grace_dur = if latino_priority {
+                        Duration::from_millis(self.config.soft_grace_ms.max(4600))
+                    } else {
+                        Duration::from_millis(self.config.soft_grace_ms)
+                    };
                     // Aggressive Early-Exit: any verified 1080p+ English stream arriving in <800ms
                     // immediately aborts all other pending tasks (never risks hitting the 7s deadline).
                     if fast_english_hit && !self.config.hindi_only && t_all.elapsed() < grace_dur {
@@ -842,8 +879,7 @@ impl ProviderHub {
             season: content.season,
             episode: content.episode,
             expires_at: now_unix_secs().saturating_add(self.config.stream_token_ttl_secs),
-            known_size: stream.known_size,
-        };
+            known_size: stream.known_size, extra_headers: stream.extra_headers.clone(), };
         self.cache.register_target(target);
 
         let token = self
@@ -880,8 +916,7 @@ impl ProviderHub {
             season: None,
             episode: None,
             expires_at: now_unix_secs().saturating_add(self.config.stream_token_ttl_secs),
-            known_size: None,
-        };
+            known_size: None, extra_headers: Vec::new(), };
         self.cache.register_target(target);
 
         let token = self

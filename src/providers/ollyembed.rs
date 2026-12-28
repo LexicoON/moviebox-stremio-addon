@@ -295,8 +295,7 @@ impl OllyEmbedClient {
                 is_dash: false,
                 is_hls,
                 cdn_rank: 96,
-                known_size: None,
-            });
+                known_size: None, extra_headers: Vec::new(), });
         }
         out
     }

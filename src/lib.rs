@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod config;
 pub mod host_pool;
+pub mod liveness;
 pub mod metrics;
 pub mod providers;
 pub mod proxy;

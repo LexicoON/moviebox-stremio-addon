@@ -391,8 +391,7 @@ impl FourKhdHubClient {
                 is_dash: false,
                 is_hls: false,
                 cdn_rank: rank_cdn_host(&final_url),
-                known_size: verified_size,
-            });
+                known_size: verified_size, extra_headers: Vec::new(), });
         }
         if out.is_empty() {
             return Err(anyhow!("4KHDHub resolved URL remained intermediate or failed SSRF guard"));

@@ -5,10 +5,12 @@ edition = "2021"
 description = "Private, high-speed Stremio Addon backed by MovieBox/Dramachi/4KHDHub with SQLite+LRU caching and parallel HTTP Range ring-buffer proxy"
 
 [dependencies]
+aes = "0.8"
 anyhow = "1.0"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1.9"
+cbc = "0.1"
 dashmap = "6.1"
 dotenvy = "0.15"
 futures-util = "0.3"
