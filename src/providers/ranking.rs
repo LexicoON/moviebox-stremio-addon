@@ -567,17 +567,22 @@ fn format_stremio_stream_inner(
     };
 
     let torrent_badge = if stream.is_torrent { "🧲 " } else { "" };
-    let name = format!(
-        "{speed_icon} {torrent_badge}{short_prov} • {res_badge}\n{} • {audio_badge}",
-        stream.codec
-    );
+    // AIOStreams-style presentation that mirrors the NovaStream custom formatter, so the addon
+    // looks identical when used standalone (no AIO in front).
+    let aio_res = match stream.height {
+        h if h >= 2160 => "✨ 4K".to_string(),
+        h if h >= 1440 => "📀 2K".to_string(),
+        h if h >= 1080 => "🧿 1080p".to_string(),
+        h if h >= 720 => "💿 720p".to_string(),
+        _ => res_badge.clone(),
+    };
+    let name = format!("{torrent_badge}🍿 MovieBox\n{speed_icon} {short_prov}");
 
     let size_part = stream
         .file_size
         .map(format_size_human)
         .map(|s| format!(" • 📦 {s}"))
         .unwrap_or_default();
-
     let fmt_upper = stream.format.to_ascii_uppercase();
     let vcodec_upper = stream.codec.to_ascii_uppercase();
     let acodec_upper = stream.audio_codec.to_ascii_uppercase();
@@ -595,20 +600,18 @@ fn format_stremio_stream_inner(
         ""
     };
 
-    let filename_line = stream
-        .filename
-        .as_deref()
-        .map(|f| format!("\n📄 {f}"))
-        .unwrap_or_default();
-
     let provider_badge = if stream.is_torrent {
         format!("🧲 {}", stream.provider)
     } else {
         stream.provider.clone()
     };
+    let title_line = stream
+        .filename
+        .clone()
+        .unwrap_or_else(|| format!("{} ({})", stream.format, stream.codec));
     let description = format!(
-        "{} ({}) • {} + {}{size_part}{webos_ok}{filename_line}",
-        provider_badge, stream.format, stream.codec, stream.audio_codec
+        "🎬 {aio_res} • {}{size_part}{webos_ok}\n🌍 {audio_badge}\n⚡ {title_line}\n🏷️ {provider_badge}",
+        stream.codec
     );
 
     let binge_group = explicit_binge_group.unwrap_or_else(|| {

@@ -25,7 +25,7 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, Api, DhtSessionConfig, ListenerMode, ListenerOptions,
+    AddTorrent, AddTorrentOptions, Api, ConnectionOptions, DhtSessionConfig, ListenerMode, ListenerOptions,
     ManagedTorrent, Session, SessionOptions,
 };
 use std::collections::HashSet;
@@ -350,6 +350,8 @@ pub struct TorrentManager {
     readahead_bytes: u64,
     /// Cancel flags for the warm-ahead task of each torrent file currently played.
     warm_tasks: DashMap<String, Arc<AtomicBool>>,
+    /// SOCKS5 proxy URL for outgoing torrent traffic (peer connections, trackers, webseeds).
+    proxy: Option<String>,
     session: OnceCell<Arc<Session>>,
 }
 
@@ -367,6 +369,7 @@ impl TorrentManager {
             cleanup_evicted: AtomicU64::new(0),
             readahead_bytes: config.torrent_readahead_mb.saturating_mul(1024 * 1024),
             warm_tasks: DashMap::new(),
+            proxy: config.torrent_proxy.clone(),
             session: OnceCell::new(),
         }
     }
@@ -407,6 +410,16 @@ impl TorrentManager {
                     enable_upnp_port_forwarding: false,
                     ..Default::default()
                 });
+                if let Some(proxy) = &self.proxy {
+                    // Route every outgoing torrent connection through the SOCKS5 proxy so peers never
+                    // see the phone's real IP (librqbit supports socks5://[user:pass@]host:port).
+                    opts.connect = Some(ConnectionOptions {
+                        proxy_url: Some(proxy.clone()),
+                        ..Default::default()
+                    });
+                    info!("Torrent traffic routed through SOCKS5 proxy: {}", proxy.split('@').last().unwrap_or(proxy));
+                    opts.listen = None; // inbound peers are useless behind a proxy
+                }
                 opts.concurrent_init_limit = Some(4);
                 opts.peer_limit = Some(48);
                 let session = Session::new_with_opts(self.data_dir.clone(), opts)

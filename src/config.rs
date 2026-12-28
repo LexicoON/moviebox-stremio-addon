@@ -118,6 +118,7 @@ struct FileConfig {
     torrent_data_dir: Option<String>,
     torrent_readahead_mb: Option<u64>,
     enable_torrentio: Option<bool>,
+    torrent_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +208,8 @@ pub struct AppConfig {
     pub torrent_readahead_mb: u64,
     /// Torrentio public index → torrent streams served by the embedded engine (default on).
     pub enable_torrentio: bool,
+    /// Optional SOCKS5 proxy for all torrent peer/tracker connections (e.g. `socks5://127.0.0.1:9050`).
+    pub torrent_proxy: Option<String>,
 }
 
 impl AppConfig {
@@ -638,6 +641,7 @@ impl AppConfig {
         let enable_torrentio = parse_env_bool("ENABLE_TORRENTIO")?
             .or(file_cfg.enable_torrentio)
             .unwrap_or(true);
+        let torrent_proxy = env_non_empty("TORRENT_PROXY").or(file_cfg.torrent_proxy);
 
         Ok(Self {
             secret_key,
@@ -718,6 +722,7 @@ impl AppConfig {
             torrent_data_dir,
             torrent_readahead_mb,
             enable_torrentio,
+            torrent_proxy,
         })
     }
 
@@ -803,6 +808,7 @@ impl AppConfig {
             torrent_data_dir,
             torrent_readahead_mb: 48,
             enable_torrentio: false,
+            torrent_proxy: None,
         }
     }
 }

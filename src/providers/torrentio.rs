@@ -157,6 +157,14 @@ pub fn stream_from_json(item: &Value) -> Option<(u32, ResolvedStream)> {
         .map(|e| e.to_ascii_uppercase())
         .filter(|e| matches!(e.as_str(), "MKV" | "MP4" | "AVI" | "TS" | "WEBM" | "MOV" | "M4V"))
         .unwrap_or_else(|| "MKV".to_string());
+    // Unsupported containers/codecs are what ExoPlayer reports as "unrecognized file format"
+    // (AVI/MPG with XviD/DivX/VC-1): don't offer streams that cannot play on the client.
+    if !matches!(ext.as_str(), "MKV" | "MP4") {
+        return None;
+    }
+    if lower.contains("vc-1") || lower.contains("vc1") || lower.contains("xvid") || lower.contains("divx") || lower.contains("mpeg2") || lower.contains("mpeg-2") {
+        return None;
+    }
     let codec = if lower.contains("hevc") || lower.contains("x265") || lower.contains("h.265") || lower.contains("h265") {
         "HEVC"
     } else if lower.contains("av1") {
@@ -368,6 +376,24 @@ mod tests {
         assert_eq!(s.resource_id.as_deref(), Some("0"));
         assert!(s.url.starts_with("magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"));
         assert!(s.url.contains("&tr=udp"));
+    }
+
+    #[test]
+    fn skips_containers_and_codecs_exoplayer_cannot_play() {
+        let avi = json!({
+            "name": "Torrentio\nHD",
+            "title": "Origen.avi\n👤 30 💾 700 MB",
+            "infoHash": "452A779504892333BCE4270819A5910653292C16",
+            "behaviorHints": { "filename": "Origen.2010.Latino.avi" }
+        });
+        assert!(stream_from_json(&avi).is_none(), "AVI must be filtered");
+        let vc1 = json!({
+            "name": "Torrentio\n1080p",
+            "title": "Movie.2010.VC-1.Latino.mkv\n👤 30 💾 8 GB",
+            "infoHash": "452A779504892333BCE4270819A5910653292C16",
+            "behaviorHints": { "filename": "Movie.2010.VC-1.Latino.mkv" }
+        });
+        assert!(stream_from_json(&vc1).is_none(), "VC-1 must be filtered");
     }
 
     #[test]
