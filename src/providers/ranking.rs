@@ -125,9 +125,44 @@ pub fn score_stream_for_webos(stream: &ResolvedStream, preferred_audio: &[String
     score_stream_for_webos_with_cap(stream, preferred_audio, Some(DEFAULT_MAX_FILE_SIZE_BYTES))
 }
 
+pub fn is_latino_stream(stream: &ResolvedStream) -> bool {
+    let lang_lower = stream.audio_language.to_ascii_lowercase();
+    let fname_lower = stream
+        .filename
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let combined = format!("{lang_lower} {fname_lower}");
+    combined.contains("latino")
+        || combined.contains("latam")
+        || combined.contains("es-la")
+        || combined.contains("es_la")
+}
+
+pub fn is_spanish_stream(stream: &ResolvedStream) -> bool {
+    if is_latino_stream(stream) {
+        return true;
+    }
+    let lang_lower = stream.audio_language.to_ascii_lowercase();
+    let fname_lower = stream
+        .filename
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let combined = format!("{lang_lower} {fname_lower}");
+    combined.contains("español")
+        || combined.contains("espanol")
+        || combined.contains("castellano")
+        || combined.contains("es-es")
+        || combined.contains("es_es")
+        || combined
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| matches!(t, "spanish" | "spa" | "es"))
+}
+
 pub fn score_stream_for_webos_with_cap(
     stream: &ResolvedStream,
-    _preferred_audio: &[String],
+    preferred_audio: &[String],
     max_file_size_bytes: Option<u64>,
 ) -> i32 {
     let tier = classify_audio_tier(stream);
@@ -137,6 +172,22 @@ pub fn score_stream_for_webos_with_cap(
         AudioTier::Unknown => 500,
         AudioTier::BannedRegional => -1000,
     };
+
+    // Spanish/Latino priority boost when PREFERRED_AUDIO includes es / es-la / spa / spanish / latino.
+    // Default test configs with ["en", "original"] keep English-First ordering intact.
+    let prefer_spanish = preferred_audio.iter().any(|p| {
+        let pl = p.trim().to_ascii_lowercase();
+        matches!(pl.as_str(), "es" | "es-la" | "es_la" | "es-es" | "spa" | "spanish" | "latino" | "latam")
+    });
+    if prefer_spanish && tier != AudioTier::BannedRegional {
+        if is_latino_stream(stream) {
+            score += 400;
+        } else if is_spanish_stream(stream) {
+            score += 300;
+        } else if stream.is_dual_audio {
+            score += 40;
+        }
+    }
 
     // Aniwatch-API receives +1000 base tier priority across both English Dub and Sub anime streams.
     if stream.provider == "Aniwatch" && tier == AudioTier::Original {
