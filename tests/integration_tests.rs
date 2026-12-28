@@ -201,6 +201,9 @@ fn test_dramachi_4khdhub_and_ssrf_guard() {
     assert!(!validate_playback_url("https://172.16.50.7/internal"));
     assert!(!validate_playback_url("https://[::1]/loopback"));
     assert!(!validate_playback_url("https://cdn.example.com/archive.zip"));
+    // `.zip` as a hostname TLD must remain allowed (Vimeos CDN): only .zip *files* are blocked.
+    assert!(validate_playback_url("https://p3.vimeos.zip/hls2/x/master.m3u8?t=1"));
+    assert!(!validate_playback_url("https://cdn.example.com/files/video.zip?x=1"));
     assert!(!validate_playback_url("https://cdn.example.com/login.php"));
     assert!(
         rank_cdn_host("https://pixel.hubcloud.dad/x")

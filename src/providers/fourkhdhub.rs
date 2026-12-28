@@ -865,7 +865,10 @@ pub fn validate_playback_url(raw_url: &str) -> bool {
         }
     }
     let lower_url = raw_url.to_ascii_lowercase();
-    if lower_url.contains(".zip") || lower_url.contains("login.php") || lower_url.contains("logout") {
+    // Only block actual .zip *files* (download/zip endpoints). Hostnames can legitimately end in
+    // the `.zip` TLD (e.g. Vimeos CDN: p3.vimeos.zip / s13.vimeos.zip) and must stay proxyable.
+    let lower_path = u.path().to_ascii_lowercase();
+    if lower_path.ends_with(".zip") || lower_url.contains("login.php") || lower_url.contains("logout") {
         return false;
     }
     true

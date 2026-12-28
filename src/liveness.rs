@@ -13,8 +13,8 @@
 use crate::cache::{CacheStore, ResolvedStream};
 use std::time::Duration;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(2200);
-const TOTAL_DEADLINE: Duration = Duration::from_millis(2600);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(3000);
+const TOTAL_DEADLINE: Duration = Duration::from_millis(3400);
 const ALIVE_TTL_SECS: u64 = 600;
 const DEAD_TTL_SECS: u64 = 300;
 const MAX_PLAYLIST_BYTES: usize = 16 * 1024;
