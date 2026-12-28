@@ -1,11 +1,12 @@
-//! Stream liveness validation: probes stream URLs before exposing them and drops dead links.
+//! Stream liveness validation: probes stream URLs before exposing them, drops dead links and
+//! learns the real max resolution of HLS master playlists (so badges/filenames stop lying).
 //!
 //! Dead examples seen in practice: HLS URL answering HTTP 404 (or HTML error page instead of
 //! `#EXTM3U`), MP4 answering 404/410/5xx. Results are cached in the kv store so cached bundles
 //! do not re-probe on every request.
 //!
 //! Policy (fail-open on ambiguity):
-//! - alive  (2xx/3xx/429, or valid `#EXTM3U` / `<MPD` body) -> keep, cache "1" 10 min
+//! - alive  (2xx/3xx/429, or valid `#EXTM3U` / `<MPD` body) -> keep, cache "1" or "1:<height>" 10 min
 //! - dead   (400/401/403/404/405/410/451/5xx, or non-HLS body for an HLS URL, or non-MPD for .mpd) -> drop, cache "0" 5 min
 //! - unknown (timeout / network error / body unreadable) -> keep, do not cache
 
@@ -16,6 +17,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(2200);
 const TOTAL_DEADLINE: Duration = Duration::from_millis(2600);
 const ALIVE_TTL_SECS: u64 = 600;
 const DEAD_TTL_SECS: u64 = 300;
+const MAX_PLAYLIST_BYTES: usize = 16 * 1024;
 
 fn cache_key(url: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -32,8 +34,62 @@ pub enum Liveness {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeOutcome {
+    pub liveness: Liveness,
+    /// Max vertical resolution advertised by an HLS master playlist, when detected.
+    pub max_height: Option<u32>,
+}
+
+impl ProbeOutcome {
+    fn alive(max_height: Option<u32>) -> Self {
+        Self { liveness: Liveness::Alive, max_height }
+    }
+    fn dead() -> Self {
+        Self { liveness: Liveness::Dead, max_height: None }
+    }
+    fn unknown() -> Self {
+        Self { liveness: Liveness::Unknown, max_height: None }
+    }
+}
+
+/// Extracts the highest `RESOLUTION=WxH` height from an HLS master playlist.
+pub fn hls_master_max_height(playlist: &str) -> Option<u32> {
+    let mut max_h: Option<u32> = None;
+    for line in playlist.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("#EXT-X-STREAM-INF") {
+            continue;
+        }
+        let Some(pos) = trimmed.find("RESOLUTION=") else { continue };
+        let rest = &trimmed[pos + "RESOLUTION=".len()..];
+        let end = rest.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(rest.len());
+        let val = &rest[..end];
+        if let Some((_, h)) = val.to_ascii_lowercase().split_once('x') {
+            if let Ok(h) = h.trim().parse::<u32>() {
+                if h > 0 {
+                    max_h = Some(max_h.map_or(h, |m| m.max(h)));
+                }
+            }
+        }
+    }
+    max_h
+}
+
+fn cached_verdict(raw: Option<&str>) -> Option<(Liveness, Option<u32>)> {
+    match raw {
+        Some("0") => Some((Liveness::Dead, None)),
+        Some("1") => Some((Liveness::Alive, None)),
+        Some(v) if v.starts_with("1:") => {
+            let h = v[2..].parse::<u32>().ok();
+            Some((Liveness::Alive, h))
+        }
+        _ => None,
+    }
+}
+
 /// Probe one stream URL.
-pub async fn probe_stream(client: &reqwest::Client, stream: &ResolvedStream) -> Liveness {
+pub async fn probe_stream(client: &reqwest::Client, stream: &ResolvedStream) -> ProbeOutcome {
     let lower = stream.url.to_ascii_lowercase();
     let is_hls = stream.is_hls || lower.contains(".m3u8");
     let is_dash = stream.is_dash || lower.contains(".mpd");
@@ -67,55 +123,62 @@ pub async fn probe_stream(client: &reqwest::Client, stream: &ResolvedStream) -> 
 
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(_) => return Liveness::Unknown,
+        Err(_) => return ProbeOutcome::unknown(),
     };
     let status = resp.status().as_u16();
     if status == 429 {
-        return Liveness::Unknown; // rate limit: transient, don't kill the stream
+        return ProbeOutcome::unknown(); // rate limit: transient, don't kill the stream
     }
     if status >= 400 {
-        return Liveness::Dead;
+        return ProbeOutcome::dead();
     }
 
-    // Read a small prefix of the body to validate playlist/manifest types.
+    // Read a prefix of the body to validate playlist/manifest types (master playlists can list
+    // many variants, so read up to 16 KB).
     if is_hls || is_dash {
         let mut body = Vec::new();
         let mut resp = resp;
-        while body.len() < 2048 {
+        while body.len() < MAX_PLAYLIST_BYTES {
             match tokio::time::timeout(Duration::from_millis(900), resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    let take = (2048 - body.len()).min(chunk.len());
+                    let take = (MAX_PLAYLIST_BYTES - body.len()).min(chunk.len());
                     body.extend_from_slice(&chunk[..take]);
                 }
                 Ok(Ok(None)) => break,
-                _ => return Liveness::Unknown,
+                _ => {
+                    if body.is_empty() {
+                        return ProbeOutcome::unknown();
+                    }
+                    break;
+                }
             }
         }
         let text = String::from_utf8_lossy(&body);
         let trimmed = text.trim_start_matches('\u{feff}').trim_start();
         if is_hls {
             if trimmed.starts_with("#EXTM3U") {
-                return Liveness::Alive;
+                return ProbeOutcome::alive(hls_master_max_height(&text));
             }
             if trimmed.is_empty() {
-                return Liveness::Unknown;
+                return ProbeOutcome::unknown();
             }
-            return Liveness::Dead;
+            return ProbeOutcome::dead();
         }
         if is_dash {
             if trimmed.starts_with("<?xml") || trimmed.contains("<MPD") {
-                return Liveness::Alive;
+                return ProbeOutcome::alive(None);
             }
             if trimmed.is_empty() {
-                return Liveness::Unknown;
+                return ProbeOutcome::unknown();
             }
-            return Liveness::Dead;
+            return ProbeOutcome::dead();
         }
     }
-    Liveness::Alive
+    ProbeOutcome::alive(None)
 }
 
-/// Filters a ranked stream list, removing dead URLs. Order is preserved.
+/// Filters a ranked stream list, removing dead URLs and correcting reported heights with the
+/// real max resolution detected in HLS master playlists. Order is preserved.
 pub async fn filter_live_streams(
     client: &reqwest::Client,
     cache: &CacheStore,
@@ -124,14 +187,10 @@ pub async fn filter_live_streams(
     if streams.is_empty() {
         return streams;
     }
-    let mut verdicts: Vec<Option<Liveness>> = Vec::with_capacity(streams.len());
+    let mut verdicts: Vec<Option<(Liveness, Option<u32>)>> = Vec::with_capacity(streams.len());
     let mut to_probe: Vec<usize> = Vec::new();
     for (i, s) in streams.iter().enumerate() {
-        let verdict = match cache.get_kv(&cache_key(&s.url)).as_deref() {
-            Some("1") => Some(Liveness::Alive),
-            Some("0") => Some(Liveness::Dead),
-            _ => None,
-        };
+        let verdict = cached_verdict(cache.get_kv(&cache_key(&s.url)).as_deref());
         if verdict.is_none() {
             to_probe.push(i);
         }
@@ -146,10 +205,16 @@ pub async fn filter_live_streams(
         });
         let results = tokio::time::timeout(TOTAL_DEADLINE, futures_util::future::join_all(futs)).await;
         if let Ok(list) = results {
-            for (i, verdict) in list {
-                verdicts[i] = Some(verdict);
-                match verdict {
-                    Liveness::Alive => cache.put_kv(&cache_key(&streams[i].url), "1", ALIVE_TTL_SECS),
+            for (i, outcome) in list {
+                verdicts[i] = Some((outcome.liveness, outcome.max_height));
+                match outcome.liveness {
+                    Liveness::Alive => {
+                        let val = match outcome.max_height {
+                            Some(h) => format!("1:{h}"),
+                            None => "1".to_string(),
+                        };
+                        cache.put_kv(&cache_key(&streams[i].url), &val, ALIVE_TTL_SECS);
+                    }
                     Liveness::Dead => cache.put_kv(&cache_key(&streams[i].url), "0", DEAD_TTL_SECS),
                     Liveness::Unknown => {}
                 }
@@ -161,8 +226,19 @@ pub async fn filter_live_streams(
     streams
         .into_iter()
         .zip(verdicts)
-        .filter(|(_, verdict)| !matches!(verdict, Some(Liveness::Dead)))
-        .map(|(s, _)| s)
+        .filter_map(|(mut s, verdict)| match verdict {
+            Some((Liveness::Dead, _)) => None,
+            Some((_, Some(h))) if h > 0 => {
+                // Trust the playlist over provider guesses (sites overstate quality constantly).
+                s.height = h;
+                s.is_hls = true;
+                if !s.format.eq_ignore_ascii_case("MP4") {
+                    s.format = "HLS".to_string();
+                }
+                Some(s)
+            }
+            _ => Some(s),
+        })
         .collect()
 }
 
@@ -176,5 +252,21 @@ mod tests {
         let b = cache_key("https://example.com/a.m3u8");
         assert_eq!(a, b);
         assert!(a.starts_with("live:") && a.len() <= 40);
+    }
+
+    #[test]
+    fn parses_master_max_height() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=654612,RESOLUTION=852x480\nv480.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1702879,RESOLUTION=1280x720\nv720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=363474,QUALITY=lowest,RESOLUTION=320x240\nv240.m3u8\n";
+        assert_eq!(hls_master_max_height(master), Some(720));
+        let media = "#EXTM3U\n#EXTINF:10,\nseg.ts\n";
+        assert_eq!(hls_master_max_height(media), None);
+    }
+
+    #[test]
+    fn cached_verdict_formats() {
+        assert_eq!(cached_verdict(Some("0")), Some((Liveness::Dead, None)));
+        assert_eq!(cached_verdict(Some("1")), Some((Liveness::Alive, None)));
+        assert_eq!(cached_verdict(Some("1:1080")), Some((Liveness::Alive, Some(1080))));
+        assert_eq!(cached_verdict(None), None);
     }
 }

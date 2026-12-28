@@ -1336,7 +1336,30 @@ async fn test_early_exit_ram_bypass_and_hls_origin_referer_proxy() {
                 axum::response::Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
-                    .body(Body::from("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",LANGUAGE=\"en\",NAME=\"English\",URI=\"audio_en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nseg_0.ts\n"))
+                    .body(Body::from("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",LANGUAGE=\"en\",NAME=\"English\",URI=\"audio_en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nvariant.m3u8\n"))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/hls/variant.m3u8",
+            get(|headers: HeaderMap| async move {
+                let ref_ok = headers
+                    .get(header::REFERER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.starts_with("http"))
+                    .unwrap_or(false);
+                let orig_ok = headers
+                    .get(header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.starts_with("http"))
+                    .unwrap_or(false);
+                if !ref_ok || !orig_ok {
+                    return (StatusCode::FORBIDDEN, "Missing Referer or Origin".to_string()).into_response();
+                }
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                    .body(Body::from("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg_0.ts\n"))
                     .unwrap()
             }),
         )
@@ -1421,8 +1444,22 @@ async fn test_early_exit_ram_bypass_and_hls_origin_referer_proxy() {
     let m3u8_text = String::from_utf8(r_m3u8.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(m3u8_text.contains("/hls/"));
     assert!(!m3u8_text.contains("seg_0.ts"));
+    assert!(!m3u8_text.contains("variant.m3u8"));
 
-    let seg_line = m3u8_text.lines().find(|l| !l.starts_with('#') && l.contains("/hls/")).unwrap();
+    // master -> child playlist must also be rewritten (context-aware: URI after STREAM-INF is a playlist)
+    let var_line = m3u8_text.lines().find(|l| !l.starts_with('#') && l.contains("/hls/")).unwrap();
+    let var_path = var_line.split("7000").nth(1).unwrap();
+    let r_var = router
+        .clone()
+        .oneshot(Request::builder().uri(var_path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_var.status(), StatusCode::OK);
+    let child_text = String::from_utf8(r_var.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(child_text.contains("/hls/"));
+    assert!(!child_text.contains("seg_0.ts"));
+
+    let seg_line = child_text.lines().find(|l| !l.starts_with('#') && l.contains("/hls/")).unwrap();
     let seg_path = seg_line.split("7000").nth(1).unwrap();
     let r_seg = router
         .clone()

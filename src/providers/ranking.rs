@@ -516,11 +516,13 @@ fn format_stremio_stream_inner(
     parse_hint: Option<(&str, Option<u16>, &str, Option<u32>, Option<u32>)>,
 ) -> StremioStream {
     let res_badge = match stream.height {
-        2160.. => "4K 2160p",
-        1080..=2159 => "1080p",
-        720..=1079 => "720p",
-        h if h > 0 => "480p",
-        _ => "HD",
+        2160.. => "4K 2160p".to_string(),
+        1080..=2159 => "1080p".to_string(),
+        720..=1079 => "720p".to_string(),
+        480..=719 => "480p".to_string(),
+        360..=479 => "360p".to_string(),
+        h if h > 0 => format!("{h}p"),
+        _ => "HD".to_string(),
     };
 
     let audio_badge: String = if is_latino_stream(stream) {

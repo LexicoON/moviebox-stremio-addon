@@ -383,7 +383,9 @@ impl ProxyManager {
             Ok(t) => t,
             Err(resp) => return resp,
         };
-        let is_playlist_url = target.is_hls || target.upstream_url.to_ascii_lowercase().contains(".m3u8");
+        let is_playlist_url = target.is_hls
+            || target.mime_type.to_ascii_lowercase().contains("mpegurl")
+            || target.upstream_url.to_ascii_lowercase().contains(".m3u8");
         if is_playlist_url {
             return self.handle_hls_manifest(method, &target, public_base).await;
         }
@@ -604,7 +606,7 @@ impl ProxyManager {
             .clone()
             .or_else(|| parent.referer.as_deref().and_then(origin_from_url));
 
-        let sign_child = |raw_ref: &str| -> String {
+        let sign_child = |raw_ref: &str, force_playlist: bool| -> String {
             let Ok(joined) = base_url.join(raw_ref.trim()) else {
                 return raw_ref.to_string();
             };
@@ -621,7 +623,7 @@ impl ProxyManager {
                 .host_str()
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| parent.allowed_host.clone());
-            let is_hls = abs.to_ascii_lowercase().contains(".m3u8");
+            let is_hls = force_playlist || abs.to_ascii_lowercase().contains(".m3u8");
             let mime_type = if is_hls {
                 "application/vnd.apple.mpegurl".to_string()
             } else if abs.to_ascii_lowercase().contains(".mp4")
@@ -658,28 +660,42 @@ impl ProxyManager {
             format!("{pub_base}/hls/{tok}")
         };
 
-        playlist
-            .lines()
-            .map(|line| {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    return String::new();
-                }
-                if trimmed.starts_with('#') {
-                    if trimmed.contains("URI=\"") {
-                        return uri_re
+        // Context-aware rewrite: URI attributes of `#EXT-X-MEDIA` / `#EXT-X-I-FRAME-STREAM-INF` and
+        // the URI line right after `#EXT-X-STREAM-INF` are ALWAYS playlists even when the upstream
+        // URL carries no `.m3u8` suffix (e.g. ok.ru variant URLs). Segments get is_hls=false so
+        // relative segment names inside a child playlist never leak to the player un-rewritten.
+        let mut out: Vec<String> = Vec::with_capacity(playlist.lines().count());
+        let mut prev_was_stream_inf = false;
+        for line in playlist.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                out.push(String::new());
+                prev_was_stream_inf = false;
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                let is_stream_inf = trimmed.starts_with("#EXT-X-STREAM-INF");
+                if trimmed.contains("URI=\"") {
+                    let force_playlist = trimmed.starts_with("#EXT-X-MEDIA")
+                        || trimmed.starts_with("#EXT-X-I-FRAME-STREAM-INF");
+                    out.push(
+                        uri_re
                             .replace_all(trimmed, |caps: &regex::Captures| {
                                 let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                                format!("URI=\"{}\"", sign_child(inner))
+                                format!("URI=\"{}\"", sign_child(inner, force_playlist))
                             })
-                            .into_owned();
-                    }
-                    return trimmed.to_string();
+                            .into_owned(),
+                    );
+                } else {
+                    out.push(trimmed.to_string());
                 }
-                sign_child(trimmed)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+                prev_was_stream_inf = is_stream_inf;
+            } else {
+                out.push(sign_child(trimmed, prev_was_stream_inf));
+                prev_was_stream_inf = false;
+            }
+        }
+        out.join("\n")
     }
 
     async fn handle_dash_manifest(&self, target: &RegisteredTarget, public_base: &str) -> Response {
