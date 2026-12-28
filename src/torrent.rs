@@ -140,6 +140,13 @@ pub fn engine_magnet_url(raw: &str) -> Option<String> {
         let enc: String = url::form_urlencoded::byte_serialize(tr.as_bytes()).collect();
         params.push(format!("tr={enc}"));
     }
+    // Site magnets often carry a single dead tracker; add the public ones so peers are found fast.
+    for tr in crate::providers::torrentio::TRACKERS {
+        if !parsed.trackers.iter().any(|t| t == tr) {
+            let enc: String = url::form_urlencoded::byte_serialize(tr.as_bytes()).collect();
+            params.push(format!("tr={enc}"));
+        }
+    }
     if params.is_empty() {
         return None;
     }

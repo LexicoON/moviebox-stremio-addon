@@ -31,3 +31,5 @@ torrent_enabled = true
 torrent_cache_gb = 12
 torrent_max_age_hours = 48
 # torrent_data_dir = "./data/torrents"
+# torrent_readahead_mb = 48
+# enable_torrentio = true

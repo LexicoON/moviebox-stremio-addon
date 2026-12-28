@@ -562,6 +562,7 @@ fn format_stremio_stream_inner(
         "Catflix" => "CF",
         "Miruro" => "MR",
         "HackTorrent" => "HT",
+        "Torrentio" => "TIO",
         other => other,
     };
 

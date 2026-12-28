@@ -117,6 +117,7 @@ struct FileConfig {
     torrent_max_age_hours: Option<u64>,
     torrent_data_dir: Option<String>,
     torrent_readahead_mb: Option<u64>,
+    enable_torrentio: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +205,8 @@ pub struct AppConfig {
     pub torrent_data_dir: PathBuf,
     /// Bytes kept downloaded ahead of the player's read position while a torrent plays.
     pub torrent_readahead_mb: u64,
+    /// Torrentio public index → torrent streams served by the embedded engine (default on).
+    pub enable_torrentio: bool,
 }
 
 impl AppConfig {
@@ -632,6 +635,9 @@ impl AppConfig {
             .or(file_cfg.torrent_readahead_mb)
             .unwrap_or(48)
             .clamp(0, 512);
+        let enable_torrentio = parse_env_bool("ENABLE_TORRENTIO")?
+            .or(file_cfg.enable_torrentio)
+            .unwrap_or(true);
 
         Ok(Self {
             secret_key,
@@ -711,6 +717,7 @@ impl AppConfig {
             torrent_max_age_hours,
             torrent_data_dir,
             torrent_readahead_mb,
+            enable_torrentio,
         })
     }
 
@@ -795,6 +802,7 @@ impl AppConfig {
             torrent_max_age_hours: 48,
             torrent_data_dir,
             torrent_readahead_mb: 48,
+            enable_torrentio: false,
         }
     }
 }

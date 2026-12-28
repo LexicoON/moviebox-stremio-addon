@@ -13,6 +13,7 @@ pub mod ollyembed;
 pub mod ranking;
 pub mod smashystream;
 pub mod superembed;
+pub mod torrentio;
 pub mod videasy;
 pub mod vidora;
 
@@ -41,6 +42,7 @@ use crate::providers::ranking::{
 };
 use crate::providers::smashystream::SmashyStreamClient;
 use crate::providers::superembed::SuperEmbedClient;
+use crate::providers::torrentio::TorrentioClient;
 use crate::providers::videasy::VideasyClient;
 use crate::providers::vidora::VidoraClient;
 use crate::remote_config::RemoteConfigState;
@@ -88,6 +90,7 @@ pub struct ProviderHub {
     pub catflix: Arc<CatflixClient>,
     pub miruro: Arc<MiruroClient>,
     pub latam: Arc<LatamClient>,
+    pub torrentio: Arc<TorrentioClient>,
     prewarm_inflight: DashSet<String>,
     swr_inflight: DashSet<String>,
     bundle_locks: DashMap<String, Arc<Mutex<()>>>,
@@ -222,6 +225,8 @@ impl ProviderHub {
             allow_insecure,
         ));
 
+        let torrentio = Arc::new(TorrentioClient::new(api_client.clone()));
+
         let has_remote_cfg = config.remote_config_url.is_some();
         let latam = Arc::new(
             LatamClient::new(api_client.clone(), allow_insecure)
@@ -249,6 +254,7 @@ impl ProviderHub {
             catflix,
             miruro,
             latam,
+            torrentio,
             prewarm_inflight: DashSet::new(),
             swr_inflight: DashSet::new(),
             bundle_locks: DashMap::new(),
@@ -544,6 +550,21 @@ impl ProviderHub {
                 let t0 = Instant::now();
                 let streams = latam.fetch_streams(&meta, &content_owned).await;
                 TaskResult { name: "latam", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err: None }
+            });
+        }
+
+        // Torrentio (public torrent index) → magnets served by the embedded torrent engine on the A25
+        if !self.config.direct_link_mode
+            && self.config.torrent_enabled
+            && self.config.enable_torrentio
+            && !self.metrics.is_provider_cooling("torrentio")
+        {
+            let tio = Arc::clone(&self.torrentio);
+            let content_owned = content.clone();
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let streams = tio.fetch_streams(&content_owned).await;
+                TaskResult { name: "torrentio", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err: None }
             });
         }
 
@@ -886,7 +907,11 @@ impl ProviderHub {
             is_dash: stream.is_dash,
             is_hls,
             is_torrent: stream.is_torrent,
-            torrent_file_index: None,
+            torrent_file_index: if stream.is_torrent {
+                stream.resource_id.as_deref().and_then(|v| v.trim().parse::<usize>().ok())
+            } else {
+                None
+            },
             media_key: Some(content.imdb_id.clone()),
             season: content.season,
             episode: content.episode,
