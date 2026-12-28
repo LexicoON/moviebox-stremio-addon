@@ -85,6 +85,9 @@ pub struct ResolvedStream {
     pub is_dash: bool,
     #[serde(default)]
     pub is_hls: bool,
+    /// Stream URL is a `magnet:?xt=urn:btih:...` link served by the embedded torrent engine.
+    #[serde(default)]
+    pub is_torrent: bool,
     pub cdn_rank: i32,
     #[serde(default)]
     pub known_size: Option<u64>,
@@ -129,6 +132,12 @@ pub struct RegisteredTarget {
     pub is_dash: bool,
     #[serde(default)]
     pub is_hls: bool,
+    /// Route `/play/<token>` to the embedded torrent engine instead of the HTTP proxy.
+    #[serde(default)]
+    pub is_torrent: bool,
+    /// Optional torrent file index chosen by the provider (None = largest video file).
+    #[serde(default)]
+    pub torrent_file_index: Option<usize>,
     pub media_key: Option<String>,
     pub season: Option<u32>,
     pub episode: Option<u32>,

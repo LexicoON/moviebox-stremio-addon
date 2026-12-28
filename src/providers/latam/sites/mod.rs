@@ -23,6 +23,7 @@ pub mod elifilms;
 pub mod embed69;
 pub mod entrepeliculasyseries;
 pub mod hackstore;
+pub mod hacktorrent;
 pub mod hdfull;
 pub mod henaojara;
 pub mod homecine;
@@ -60,6 +61,19 @@ pub async fn run_all(
     season: Option<u32>,
     episode: Option<u32>,
     deadline: Duration,
+) -> Vec<ResolvedStream> {
+    run_all_with_torrents(client, allow_insecure, meta, season, episode, deadline, true).await
+}
+
+/// Same as [`run_all`] but lets the caller disable torrent-only sites (`TORRENT_ENABLED=false`).
+pub async fn run_all_with_torrents(
+    client: &reqwest::Client,
+    allow_insecure: bool,
+    meta: &LatamMeta,
+    season: Option<u32>,
+    episode: Option<u32>,
+    deadline: Duration,
+    torrents_enabled: bool,
 ) -> Vec<ResolvedStream> {
     let per_site = Duration::from_millis(3000);
     // Cap concurrent site scrapes so 40 sites don't thrash a 2-core box / phone (CPU + RAM).
@@ -110,6 +124,9 @@ pub async fn run_all(
     add_site!("embed69", embed69);
     add_site!("entrepeliculasyseries", entrepeliculasyseries);
     add_site!("hackstore", hackstore);
+    if torrents_enabled {
+        add_site!("hacktorrent", hacktorrent);
+    }
     add_site!("hdfull", hdfull);
     add_site!("henaojara", henaojara);
     add_site!("homecine", homecine);

@@ -90,6 +90,9 @@ fn cached_verdict(raw: Option<&str>) -> Option<(Liveness, Option<u32>)> {
 
 /// Probe one stream URL.
 pub async fn probe_stream(client: &reqwest::Client, stream: &ResolvedStream) -> ProbeOutcome {
+    if stream.is_torrent {
+        return ProbeOutcome::alive(None);
+    }
     let lower = stream.url.to_ascii_lowercase();
     let is_hls = stream.is_hls || lower.contains(".m3u8");
     let is_dash = stream.is_dash || lower.contains(".mpd");
@@ -190,6 +193,11 @@ pub async fn filter_live_streams(
     let mut verdicts: Vec<Option<(Liveness, Option<u32>)>> = Vec::with_capacity(streams.len());
     let mut to_probe: Vec<usize> = Vec::new();
     for (i, s) in streams.iter().enumerate() {
+        // Torrents are validated by the embedded engine when played; never HTTP-probe a magnet.
+        if s.is_torrent {
+            verdicts.push(Some((Liveness::Alive, None)));
+            continue;
+        }
         let verdict = cached_verdict(cache.get_kv(&cache_key(&s.url)).as_deref());
         if verdict.is_none() {
             to_probe.push(i);
@@ -268,5 +276,46 @@ mod tests {
         assert_eq!(cached_verdict(Some("1")), Some((Liveness::Alive, None)));
         assert_eq!(cached_verdict(Some("1:1080")), Some((Liveness::Alive, Some(1080))));
         assert_eq!(cached_verdict(None), None);
+    }
+
+    #[tokio::test]
+    async fn filter_live_streams_passes_torrents_untouched() {
+        let db = std::env::temp_dir().join(format!("mb_live_torrent_{}.db", rand::random::<u64>()));
+        let cache = CacheStore::open(&db).unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let torrent_stream = ResolvedStream {
+            provider: "HackTorrent".to_string(),
+            url: "magnet:?xt=urn:btih:452A779504892333BCE4270819A5910653292C16".to_string(),
+            format: "MKV".to_string(),
+            codec: "H.264".to_string(),
+            audio_codec: "AAC".to_string(),
+            audio_language: "Latino".to_string(),
+            is_hindi: false,
+            is_dual_audio: true,
+            height: 1080,
+            file_size: Some(9_000_000_000),
+            filename: Some("Movie.1080p.mkv".to_string()),
+            referer: None,
+            origin: None,
+            user_agent: None,
+            cookie: None,
+            resource_id: None,
+            is_dash: false,
+            is_hls: false,
+            is_torrent: true,
+            cdn_rank: 70,
+            known_size: Some(9_000_000_000),
+            extra_headers: Vec::new(),
+        };
+        let out = filter_live_streams(&client, &cache, vec![torrent_stream.clone()]).await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_torrent);
+        assert_eq!(out[0].url, torrent_stream.url);
+        assert_eq!(out[0].format, "MKV");
+        assert_eq!(out[0].height, 1080);
+        let _ = std::fs::remove_file(&db);
     }
 }

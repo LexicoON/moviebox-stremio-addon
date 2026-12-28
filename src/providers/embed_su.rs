@@ -172,6 +172,7 @@ impl EmbedSuClient {
             resource_id: None,
             is_dash: false,
             is_hls,
+            is_torrent: false,
             cdn_rank: 92,
             known_size: None, extra_headers: Vec::new(), };
 
@@ -285,6 +286,7 @@ impl EmbedSuClient {
             resource_id: None,
             is_dash: false,
             is_hls: true,
+            is_torrent: false,
             cdn_rank: 88,
             known_size: None, extra_headers: Vec::new(), };
 

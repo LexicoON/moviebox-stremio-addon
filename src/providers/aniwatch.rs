@@ -430,6 +430,7 @@ impl AniwatchClient {
                 resource_id: None,
                 is_dash: false,
                 is_hls,
+                is_torrent: false,
                 // Top priority anime source (+1000 tier in ranking.rs).
                 cdn_rank: if is_dub { 120 } else { 112 },
                 known_size: None, extra_headers: Vec::new(), });

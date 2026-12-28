@@ -265,6 +265,7 @@ async fn get_health(
         "directLinkMode": state.config.direct_link_mode,
         "remoteConfig": state.hub.remote_config.snapshot(),
         "activeSessions": state.proxy.active_session_count(),
+        "torrent": state.proxy.torrent_snapshot(),
         "hlsMaxConcurrentSegs": state.config.hls_max_concurrent_segs,
         "hlsAvailablePermits": state.proxy.hls_available_permits(),
         "softGraceMs": state.config.soft_grace_ms,

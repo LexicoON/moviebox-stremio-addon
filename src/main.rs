@@ -103,13 +103,31 @@ async fn main() -> Result<()> {
         Arc::clone(&hub),
         config.allow_insecure_test_upstream,
     );
-    let proxy = ProxyManager::new_with_clients(
+    let torrents = Arc::new(moviebox_stremio_addon::torrent::TorrentManager::new(&config));
+    if torrents.enabled() {
+        torrents.spawn_cleanup_task();
+        info!(
+            "Torrent streaming enabled (dir={}, cache_cap={}GB, max_age={}h, cleanup every 10min)",
+            config.torrent_data_dir.display(),
+            config.torrent_cache_gb,
+            config.torrent_max_age_hours
+        );
+    } else {
+        info!("Torrent streaming disabled (TORRENT_ENABLED=false)");
+    }
+    let torrents_for_proxy = if torrents.enabled() {
+        Some(Arc::clone(&torrents))
+    } else {
+        None
+    };
+    let proxy = ProxyManager::new_with_clients_and_torrents(
         Arc::clone(&config),
         Arc::clone(&cache),
         signer,
         stream_client,
         api_client,
         metrics,
+        torrents_for_proxy,
     );
 
     // Periodic expired SQLite / memory cache sweep

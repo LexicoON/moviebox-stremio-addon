@@ -1,0 +1,957 @@
+//! Embedded torrent streaming on top of `librqbit` (rqbit).
+//!
+//! The rqbit session is created lazily on the first torrent `/play/<token>` request so idle RAM
+//! stays ~0 and non-torrent flows are unaffected. Torrent payloads live under
+//! `<SQLITE_PATH dir>/torrents` (overridable with `TORRENT_DATA_DIR`).
+//!
+//! Flow for `GET /play/<token>` where the target is a magnet:
+//! 1. Parse the magnet (`btih` v1 hex/base32 or `btmh` v2) and dedupe by info-hash.
+//! 2. Add the torrent (rqbit returns the existing handle when already managed).
+//! 3. Wait for metadata with a bounded timeout (`METADATA_TIMEOUT`), pick the requested file
+//!    index or the largest video file, and restrict download to that file.
+//! 4. Serve the file ourselves with `Api::api_stream` so Range requests get proper 206 replies
+//!    (ExoPlayer requires it) without opening rqbit's standalone HTTP port.
+//! 5. A cleanup task runs every 10 minutes and deletes torrents (and their files) that have been
+//!    idle longer than `TORRENT_MAX_AGE_HOURS` or that push the cache over `TORRENT_CACHE_GB`.
+
+use crate::cache::RegisteredTarget;
+use crate::config::AppConfig;
+use crate::proxy::parse_http_range;
+use crate::security::now_unix_secs;
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::Response;
+use dashmap::DashMap;
+use librqbit::api::TorrentIdOrHash;
+use librqbit::{
+    AddTorrent, AddTorrentOptions, Api, DhtSessionConfig, ListenerMode, ListenerOptions,
+    ManagedTorrent, Session, SessionOptions,
+};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::OnceCell;
+use tokio_util::io::ReaderStream;
+use tracing::{debug, info, warn};
+
+/// How long we wait for magnet metadata (peers + trackers) before answering 504.
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+/// Interval of the background cleanup task.
+pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
+
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "avi", "ts", "webm", "mov", "m4v"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MagnetLink {
+    /// BTv1 info-hash as lowercase 40-char hex (from `xt=urn:btih:`).
+    pub info_hash_v1: Option<String>,
+    /// BTv2 info-hash as lowercase 64-char hex (from `xt=urn:btmh:1220...`).
+    pub info_hash_v2: Option<String>,
+    /// Display name from `dn=` / `n=`.
+    pub display_name: Option<String>,
+    /// Tracker URLs from `tr=`.
+    pub trackers: Vec<String>,
+}
+
+impl MagnetLink {
+    /// Parses a `magnet:?...` URI. Returns `None` for anything that is not a magnet link.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("magnet:?") {
+            return None;
+        }
+        let query = &trimmed["magnet:?".len()..];
+        let mut out = MagnetLink::default();
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let key = key.to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if value.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "xt" => {
+                    let lv = value.to_ascii_lowercase();
+                    if let Some(hash) = lv.strip_prefix("urn:btih:") {
+                        if out.info_hash_v1.is_none() {
+                            out.info_hash_v1 = normalize_btih(hash);
+                        }
+                    } else if let Some(rest) = lv.strip_prefix("urn:btmh:") {
+                        if out.info_hash_v2.is_none() {
+                            out.info_hash_v2 = normalize_btmh(rest);
+                        }
+                    }
+                }
+                "dn" | "n" => {
+                    if out.display_name.is_none() {
+                        out.display_name = Some(value);
+                    }
+                }
+                "tr" => {
+                    if !out.trackers.contains(&value) {
+                        out.trackers.push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if out.info_hash_v1.is_none() && out.info_hash_v2.is_none() {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Key used to dedupe torrents in the session map (v1 preferred, v2 fallback).
+    pub fn dedupe_key(&self) -> Option<String> {
+        self.info_hash_v1
+            .clone()
+            .or_else(|| self.info_hash_v2.clone())
+    }
+}
+
+pub fn is_magnet_url(raw: &str) -> bool {
+    raw.trim().to_ascii_lowercase().starts_with("magnet:?")
+}
+
+fn normalize_btih(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(s.to_ascii_lowercase());
+    }
+    if s.len() == 32 {
+        let bytes = base32_decode(s)?;
+        if bytes.len() == 20 {
+            return Some(hex::encode(bytes));
+        }
+    }
+    None
+}
+
+/// BTv2 multihash as advertised by magnets: `1220` (sha2-256, 32 bytes) + 64 hex chars.
+fn normalize_btmh(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() == 68 && s.starts_with("1220") && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(s[4..].to_ascii_lowercase());
+    }
+    None
+}
+
+/// Minimal RFC 4648 base32 decoder (case-insensitive, ignores padding) for 32-char btih hashes.
+fn base32_decode(raw: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut buffer: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut out = Vec::with_capacity(raw.len() * 5 / 8);
+    for c in raw.bytes() {
+        if c == b'=' || c == b'-' {
+            continue;
+        }
+        let up = c.to_ascii_uppercase();
+        let val = ALPHABET.iter().position(|&a| a == up)? as u64;
+        buffer = (buffer << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentFile {
+    pub index: usize,
+    pub name: String,
+    pub len: u64,
+}
+
+impl TorrentFile {
+    pub fn extension(&self) -> String {
+        Path::new(&self.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+
+    pub fn is_video(&self) -> bool {
+        VIDEO_EXTENSIONS.contains(&self.extension().as_str())
+    }
+}
+
+/// Picks the file to stream: an explicit index when supplied and valid, otherwise the largest
+/// video file (mp4/mkv/avi/ts/webm/mov/m4v), falling back to the largest file overall.
+pub fn select_torrent_file(
+    files: &[TorrentFile],
+    preferred_index: Option<usize>,
+) -> Option<&TorrentFile> {
+    if let Some(idx) = preferred_index {
+        if let Some(f) = files.iter().find(|f| f.index == idx && f.len > 0) {
+            return Some(f);
+        }
+    }
+    let largest = |pred: &dyn Fn(&TorrentFile) -> bool| -> Option<&TorrentFile> {
+        files
+            .iter()
+            .filter(|f| f.len > 0 && pred(f))
+            .max_by_key(|f| f.len)
+    };
+    largest(&|f| f.is_video()).or_else(|| largest(&|_| true))
+}
+
+pub fn guess_video_mime(filename: &str, fallback: &str) -> String {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "ts" => "video/mp2t",
+        _ => {
+            if fallback.is_empty() {
+                "application/octet-stream"
+            } else {
+                fallback
+            }
+        }
+    }
+    .to_string()
+}
+
+/// One torrent as seen by the cleanup routine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupCandidate {
+    pub key: String,
+    pub size_bytes: u64,
+    pub last_access: u64,
+}
+
+/// Pure eviction planner: first every torrent idle longer than `max_age_secs`, then (if the
+/// remaining total still exceeds `max_cache_bytes`) the oldest-accessed torrents until it fits.
+pub fn plan_cleanup(
+    candidates: &[CleanupCandidate],
+    now: u64,
+    max_age_secs: u64,
+    max_cache_bytes: u64,
+) -> Vec<String> {
+    let mut evict: Vec<String> = Vec::new();
+    let mut retained: Vec<&CleanupCandidate> = Vec::new();
+    for c in candidates {
+        if now.saturating_sub(c.last_access) > max_age_secs {
+            evict.push(c.key.clone());
+        } else {
+            retained.push(c);
+        }
+    }
+    let mut total: u64 = retained.iter().map(|c| c.size_bytes).sum();
+    retained.sort_by_key(|c| c.last_access);
+    for c in retained {
+        if total <= max_cache_bytes {
+            break;
+        }
+        evict.push(c.key.clone());
+        total = total.saturating_sub(c.size_bytes);
+    }
+    evict
+}
+
+fn torrent_footprint_bytes(handle: &ManagedTorrent) -> u64 {
+    let only_files = handle.only_files();
+    handle
+        .with_metadata(|m| match only_files.as_deref() {
+            Some(list) if !list.is_empty() => list
+                .iter()
+                .filter_map(|i| m.file_infos.get(*i).map(|f| f.len))
+                .sum::<u64>(),
+            _ => m.info.lengths().total_length(),
+        })
+        .unwrap_or(0)
+}
+
+fn collect_files(handle: &ManagedTorrent) -> anyhow::Result<Vec<TorrentFile>> {
+    handle.with_metadata(|m| {
+        m.file_infos
+            .iter()
+            .enumerate()
+            .map(|(index, f)| TorrentFile {
+                index,
+                name: f.relative_filename.to_string_lossy().replace('\\', "/"),
+                len: f.len,
+            })
+            .collect()
+    })
+}
+
+fn torrent_error(status: StatusCode, msg: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from(msg.to_string()))
+        .unwrap()
+}
+
+pub struct TorrentManager {
+    enabled: bool,
+    data_dir: PathBuf,
+    max_cache_bytes: u64,
+    max_cache_gb: f64,
+    max_age_secs: u64,
+    last_access: DashMap<String, u64>,
+    cleanup_runs: AtomicU64,
+    cleanup_evicted: AtomicU64,
+    session: OnceCell<Arc<Session>>,
+}
+
+impl TorrentManager {
+    pub fn new(config: &AppConfig) -> Self {
+        let max_cache_bytes = (config.torrent_cache_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        Self {
+            enabled: config.torrent_enabled,
+            data_dir: config.torrent_data_dir.clone(),
+            max_cache_bytes,
+            max_cache_gb: config.torrent_cache_gb,
+            max_age_secs: config.torrent_max_age_hours.saturating_mul(3600),
+            last_access: DashMap::new(),
+            cleanup_runs: AtomicU64::new(0),
+            cleanup_evicted: AtomicU64::new(0),
+            session: OnceCell::new(),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn touch(&self, key: &str) {
+        self.last_access.insert(key.to_string(), now_unix_secs());
+    }
+
+    /// Starts the lazy rqbit session (first call only).
+    pub async fn ensure_session(&self) -> anyhow::Result<Arc<Session>> {
+        if !self.enabled {
+            anyhow::bail!("torrent streaming disabled (TORRENT_ENABLED=false)");
+        }
+        let session = self
+            .session
+            .get_or_try_init(|| async {
+                tokio::fs::create_dir_all(&self.data_dir).await?;
+                let mut opts = SessionOptions::default();
+                // No on-disk DHT/session persistence: cleanup must stay fully under our control.
+                opts.dht = Some(DhtSessionConfig {
+                    persistence: None,
+                    ..Default::default()
+                });
+                opts.persistence = None;
+                opts.fastresume = false;
+                opts.ipv4_only = true;
+                opts.listen = Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: std::net::SocketAddr::from(([0u8, 0, 0, 0], 0)),
+                    enable_upnp_port_forwarding: false,
+                    ..Default::default()
+                });
+                opts.concurrent_init_limit = Some(4);
+                opts.peer_limit = Some(32);
+                let session = Session::new_with_opts(self.data_dir.clone(), opts)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed to start torrent session: {e}"))?;
+                info!(
+                    "Embedded torrent session started (dir={}, cache_cap={:.1}GB, max_age={}h)",
+                    self.data_dir.display(),
+                    self.max_cache_gb,
+                    self.max_age_secs / 3600
+                );
+                Ok::<_, anyhow::Error>(session)
+            })
+            .await?;
+        Ok(Arc::clone(session))
+    }
+
+    /// Handles `/play/<token>` for a registered torrent target (magnet in `upstream_url`).
+    pub async fn handle_play(
+        &self,
+        method: Method,
+        target: &RegisteredTarget,
+        headers: &HeaderMap,
+    ) -> Response {
+        if !self.enabled {
+            return torrent_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Torrent streaming is disabled (TORRENT_ENABLED=false)",
+            );
+        }
+        let Some(magnet) = MagnetLink::parse(&target.upstream_url) else {
+            return torrent_error(StatusCode::BAD_REQUEST, "Invalid magnet link");
+        };
+        let Some(key) = magnet.info_hash_v1.clone() else {
+            return torrent_error(
+                StatusCode::BAD_REQUEST,
+                "Magnet link has no BTv1 info-hash (required by the torrent engine)",
+            );
+        };
+        let session = match self.ensure_session().await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Torrent session unavailable for {key}: {e}");
+                return torrent_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Torrent engine unavailable",
+                );
+            }
+        };
+
+        // Dedupe by info-hash before calling add_torrent: for an already-managed magnet rqbit
+        // would otherwise re-run its magnet resolution network round-trip on every Range request.
+        let existing = librqbit::dht::Id20::from_str(&key)
+            .ok()
+            .and_then(|hash| session.get(TorrentIdOrHash::Hash(hash)));
+        let handle = match existing {
+            Some(h) => h,
+            None => {
+                let add_opts = AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                };
+                let add_fut = session.add_torrent(
+                    AddTorrent::from_url(target.upstream_url.clone()),
+                    Some(add_opts),
+                );
+                match tokio::time::timeout(METADATA_TIMEOUT, add_fut).await {
+                    Err(_) => {
+                        return torrent_error(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Torrent metadata timeout: no peers responded within 20s",
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        warn!("Torrent add failed for {key}: {e}");
+                        return torrent_error(StatusCode::BAD_GATEWAY, "Torrent add failed");
+                    }
+                    Ok(Ok(resp)) => match resp.into_handle() {
+                        Some(h) => h,
+                        None => {
+                            return torrent_error(StatusCode::BAD_GATEWAY, "Torrent was not added")
+                        }
+                    },
+                }
+            }
+        };
+        self.touch(&key);
+
+        match tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized()).await {
+            Err(_) => {
+                return torrent_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Torrent metadata timeout: no peers responded within 20s",
+                );
+            }
+            Ok(Err(e)) => {
+                warn!("Torrent initialisation failed for {key}: {e}");
+                return torrent_error(StatusCode::BAD_GATEWAY, "Torrent initialisation failed");
+            }
+            Ok(Ok(())) => {}
+        }
+
+        let files = match collect_files(&handle) {
+            Ok(f) if !f.is_empty() => f,
+            Ok(_) => return torrent_error(StatusCode::BAD_GATEWAY, "Torrent has no files"),
+            Err(e) => {
+                return torrent_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    &format!("Torrent metadata not available: {e}"),
+                );
+            }
+        };
+        let Some(selected) = select_torrent_file(&files, target.torrent_file_index).cloned() else {
+            return torrent_error(StatusCode::BAD_GATEWAY, "No playable file in torrent");
+        };
+        let total = selected.len;
+        if total == 0 {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, "bytes */0")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::empty())
+                .unwrap();
+        }
+
+        // Only fetch the selected file (saves bandwidth/disk on multi-file torrents).
+        let needs_update = handle
+            .only_files()
+            .map(|v| v != vec![selected.index])
+            .unwrap_or(true);
+        if needs_update {
+            if let Err(e) = session
+                .update_only_files(&handle, &HashSet::from([selected.index]))
+                .await
+            {
+                debug!(
+                    "update_only_files({}) skipped for {key}: {e}",
+                    selected.index
+                );
+            }
+        }
+
+        let (status, start, end) = match parse_http_range(
+            headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
+            total,
+        ) {
+            Ok(Some((s, e))) => (StatusCode::PARTIAL_CONTENT, s, e),
+            Ok(None) => (StatusCode::OK, 0, total - 1),
+            Err(()) => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::empty())
+                    .unwrap();
+            }
+        };
+        let content_len = end - start + 1;
+        let mime = guess_video_mime(&selected.name, &target.mime_type);
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, content_len.to_string())
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Content-Length, Content-Range, Accept-Ranges",
+            )
+            .header(header::CACHE_CONTROL, "no-store");
+        if status == StatusCode::PARTIAL_CONTENT {
+            builder = builder.header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{total}"),
+            );
+        }
+        if method == Method::HEAD {
+            return builder.body(Body::empty()).unwrap();
+        }
+
+        let api = Api::new(Arc::clone(&session), None);
+        let mut stream = match api
+            .api_stream(TorrentIdOrHash::Id(handle.id()), selected.index)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(
+                    "Torrent stream open failed for {key} file {}: {e}",
+                    selected.index
+                );
+                return torrent_error(StatusCode::BAD_GATEWAY, "Torrent stream error");
+            }
+        };
+        if let Err(e) = stream.seek(std::io::SeekFrom::Start(start)).await {
+            warn!("Torrent stream seek failed for {key}: {e}");
+            return torrent_error(StatusCode::BAD_GATEWAY, "Torrent stream seek error");
+        }
+        self.touch(&key);
+        debug!(
+            "Torrent stream {key} file={} ({}) range={start}-{end}/{total}",
+            selected.index, selected.name
+        );
+        let limited = stream.take(content_len);
+        let body = Body::from_stream(ReaderStream::with_capacity(limited, 64 * 1024));
+        builder.body(body).unwrap()
+    }
+
+    /// Deletes idle and over-quota torrents (with their files). Returns how many were removed.
+    pub async fn cleanup_now(&self) -> usize {
+        let Some(session) = self.session.get() else {
+            return 0;
+        };
+        let now = now_unix_secs();
+        let entries: Vec<CleanupCandidate> = session.with_torrents(|iter| {
+            iter.map(|(_id, handle)| {
+                let key = handle.info_hash().as_string().to_ascii_lowercase();
+                let last_access = self.last_access.get(&key).map(|v| *v).unwrap_or_else(|| {
+                    self.last_access.insert(key.clone(), now);
+                    now
+                });
+                CleanupCandidate {
+                    key,
+                    size_bytes: torrent_footprint_bytes(handle),
+                    last_access,
+                }
+            })
+            .collect()
+        });
+        let total_before: u64 = entries.iter().map(|c| c.size_bytes).sum();
+        let evict = plan_cleanup(&entries, now, self.max_age_secs, self.max_cache_bytes);
+        let mut removed = 0usize;
+        for key in evict {
+            let Ok(hash) = librqbit::dht::Id20::from_str(&key) else {
+                continue;
+            };
+            match session.delete(TorrentIdOrHash::Hash(hash), true).await {
+                Ok(()) => {
+                    removed += 1;
+                    let size = entries
+                        .iter()
+                        .find(|c| c.key == key)
+                        .map(|c| c.size_bytes)
+                        .unwrap_or(0);
+                    self.last_access.remove(&key);
+                    info!(
+                        torrent = %key,
+                        size_mb = size / (1024 * 1024),
+                        "Torrent removed by cleanup (files deleted)"
+                    );
+                }
+                Err(e) => warn!(torrent = %key, "Torrent cleanup delete failed: {e}"),
+            }
+        }
+        self.cleanup_runs.fetch_add(1, Ordering::Relaxed);
+        self.cleanup_evicted
+            .fetch_add(removed as u64, Ordering::Relaxed);
+        if removed > 0 {
+            info!(
+                "Torrent cleanup removed {removed} torrent(s); before={}MB cap={}MB",
+                total_before / (1024 * 1024),
+                self.max_cache_bytes / (1024 * 1024)
+            );
+        }
+        removed
+    }
+
+    /// Spawns the 10-minute cleanup loop (weak reference so the manager can be dropped).
+    pub fn spawn_cleanup_task(self: &Arc<Self>) {
+        if !self.enabled {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + CLEANUP_INTERVAL;
+            let mut ticker = tokio::time::interval_at(start, CLEANUP_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(mgr) = weak.upgrade() else { break };
+                mgr.cleanup_now().await;
+            }
+        });
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let started = self.session.get().is_some();
+        let active = self
+            .session
+            .get()
+            .map(|s| s.with_torrents(|iter| iter.count()))
+            .unwrap_or(0);
+        serde_json::json!({
+            "enabled": self.enabled,
+            "sessionStarted": started,
+            "activeTorrents": active,
+            "cacheCapGb": self.max_cache_gb,
+            "maxAgeHours": self.max_age_secs / 3600,
+            "cleanupRuns": self.cleanup_runs.load(Ordering::Relaxed),
+            "cleanupEvicted": self.cleanup_evicted.load(Ordering::Relaxed),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_v1_hex_magnet_with_name_and_trackers() {
+        let raw = "magnet:?xt=urn:btih:452A779504892333BCE4270819A5910653292C16&dn=Matrix.Revoluciones.2003.WEB-DL.1080p-Dual-Lat&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A80%2Fannounce&tr=http%3A%2F%2Fexample.org%2Fannounce";
+        let m = MagnetLink::parse(raw).unwrap();
+        assert_eq!(
+            m.info_hash_v1.as_deref(),
+            Some("452a779504892333bce4270819a5910653292c16")
+        );
+        assert_eq!(m.info_hash_v2, None);
+        assert_eq!(
+            m.display_name.as_deref(),
+            Some("Matrix.Revoluciones.2003.WEB-DL.1080p-Dual-Lat")
+        );
+        assert_eq!(m.trackers.len(), 2);
+        assert_eq!(m.dedupe_key().unwrap(), m.info_hash_v1.clone().unwrap());
+        assert!(is_magnet_url(raw));
+    }
+
+    #[test]
+    fn parses_v1_base32_magnet() {
+        // base32 of hex 0123456789abcdef0123456789abcdef01234567
+        let raw = "magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH";
+        let m = MagnetLink::parse(raw).unwrap();
+        assert_eq!(
+            m.info_hash_v1.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+    }
+
+    #[test]
+    fn parses_v2_only_magnet() {
+        let v2 = "1220".to_string() + &"ab".repeat(32);
+        let raw = format!("magnet:?xt=urn:btmh:{v2}&dn=Something");
+        let m = MagnetLink::parse(&raw).unwrap();
+        assert_eq!(m.info_hash_v1, None);
+        assert_eq!(m.info_hash_v2.as_deref(), Some("ab".repeat(32).as_str()));
+        assert_eq!(m.display_name.as_deref(), Some("Something"));
+        assert_eq!(m.dedupe_key(), m.info_hash_v2);
+    }
+
+    #[test]
+    fn rejects_non_magnets_and_magnets_without_hashes() {
+        assert!(MagnetLink::parse("https://example.com/file.mkv").is_none());
+        assert!(MagnetLink::parse("magnet:?dn=no-hash").is_none());
+        assert!(MagnetLink::parse("magnet:?xt=urn:btih:nothex").is_none());
+        assert!(!is_magnet_url("https://example.com"));
+    }
+
+    fn files() -> Vec<TorrentFile> {
+        vec![
+            TorrentFile {
+                index: 0,
+                name: "Movie/Release.nfo".into(),
+                len: 2_000,
+            },
+            TorrentFile {
+                index: 1,
+                name: "Movie/sample.mkv".into(),
+                len: 15_000_000,
+            },
+            TorrentFile {
+                index: 2,
+                name: "Movie/Movie.1080p.WEB-DL.mkv".into(),
+                len: 9_000_000_000,
+            },
+            TorrentFile {
+                index: 3,
+                name: "Movie/extras.mp4".into(),
+                len: 40_000_000,
+            },
+            TorrentFile {
+                index: 4,
+                name: "Movie/subtitle.srt".into(),
+                len: 60_000,
+            },
+        ]
+    }
+
+    #[test]
+    fn selects_largest_video_file() {
+        let f = files();
+        let chosen = select_torrent_file(&f, None).unwrap();
+        assert_eq!(chosen.index, 2);
+        assert!(chosen.name.ends_with(".mkv"));
+    }
+
+    #[test]
+    fn honours_preferred_file_index() {
+        let f = files();
+        let chosen = select_torrent_file(&f, Some(3)).unwrap();
+        assert_eq!(chosen.index, 3);
+        // Out-of-range index falls back to the largest video.
+        let chosen = select_torrent_file(&f, Some(99)).unwrap();
+        assert_eq!(chosen.index, 2);
+    }
+
+    #[test]
+    fn falls_back_to_largest_file_when_no_video_extension() {
+        let f = vec![
+            TorrentFile {
+                index: 0,
+                name: "a.bin".into(),
+                len: 100,
+            },
+            TorrentFile {
+                index: 1,
+                name: "b.dat".into(),
+                len: 900,
+            },
+        ];
+        assert_eq!(select_torrent_file(&f, None).unwrap().index, 1);
+        assert!(select_torrent_file(&[], None).is_none());
+    }
+
+    #[test]
+    fn mime_from_extension() {
+        assert_eq!(
+            guess_video_mime("Movie.mkv", "video/mp4"),
+            "video/x-matroska"
+        );
+        assert_eq!(guess_video_mime("Movie.mp4", ""), "video/mp4");
+        assert_eq!(guess_video_mime("noext", "video/mp4"), "video/mp4");
+    }
+
+    #[test]
+    fn cleanup_evicts_idle_torrents() {
+        let now = 1_000_000;
+        let cands = vec![
+            CleanupCandidate {
+                key: "old".into(),
+                size_bytes: 100,
+                last_access: now - 49 * 3600,
+            },
+            CleanupCandidate {
+                key: "fresh".into(),
+                size_bytes: 100,
+                last_access: now - 3600,
+            },
+        ];
+        let ev = plan_cleanup(&cands, now, 48 * 3600, 10_000);
+        assert_eq!(ev, vec!["old".to_string()]);
+    }
+
+    #[test]
+    fn cleanup_respects_cache_cap_oldest_first() {
+        let now = 1_000_000;
+        let cands = vec![
+            CleanupCandidate {
+                key: "a".into(),
+                size_bytes: 6,
+                last_access: now - 300,
+            },
+            CleanupCandidate {
+                key: "b".into(),
+                size_bytes: 6,
+                last_access: now - 200,
+            },
+            CleanupCandidate {
+                key: "c".into(),
+                size_bytes: 6,
+                last_access: now - 100,
+            },
+        ];
+        // 18 bytes total, cap 12 -> evict the oldest (a) -> 12 left, fits.
+        let ev = plan_cleanup(&cands, now, 48 * 3600, 12);
+        assert_eq!(ev, vec!["a".to_string()]);
+        // cap 6 -> evict a and b, keep c.
+        let ev = plan_cleanup(&cands, now, 48 * 3600, 6);
+        assert_eq!(ev, vec!["a".to_string(), "b".to_string()]);
+        // cap 18 -> exactly at cap, nothing evicted.
+        let ev = plan_cleanup(&cands, now, 48 * 3600, 18);
+        assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn cleanup_combines_age_and_cap() {
+        let now = 1_000_000;
+        let cands = vec![
+            CleanupCandidate {
+                key: "stale".into(),
+                size_bytes: 100,
+                last_access: now - 100 * 3600,
+            },
+            CleanupCandidate {
+                key: "old_but_fresh".into(),
+                size_bytes: 70,
+                last_access: now - 500,
+            },
+            CleanupCandidate {
+                key: "new".into(),
+                size_bytes: 50,
+                last_access: now - 100,
+            },
+        ];
+        // stale evicted by age; remaining 120 > cap 100 -> evict oldest of the rest.
+        let ev = plan_cleanup(&cands, now, 48 * 3600, 100);
+        assert_eq!(ev, vec!["stale".to_string(), "old_but_fresh".to_string()]);
+    }
+
+    fn test_target(upstream_url: &str, mime: &str) -> RegisteredTarget {
+        RegisteredTarget {
+            id: "play_test".into(),
+            upstream_url: upstream_url.into(),
+            allowed_host: String::new(),
+            referer: None,
+            origin: None,
+            user_agent: None,
+            cookie: None,
+            mime_type: mime.into(),
+            filename: None,
+            is_dash: false,
+            is_hls: false,
+            is_torrent: true,
+            torrent_file_index: None,
+            media_key: None,
+            season: None,
+            episode: None,
+            expires_at: now_unix_secs() + 60,
+            known_size: None,
+            extra_headers: Vec::new(),
+        }
+    }
+
+    fn test_config() -> AppConfig {
+        let mut cfg = AppConfig::for_test(
+            "test-secret-key-1234567890",
+            std::env::temp_dir().join(format!("mb_torrent_test_{}.db", rand::random::<u64>())),
+        );
+        cfg.torrent_enabled = true;
+        cfg.torrent_data_dir =
+            std::env::temp_dir().join(format!("mb_torrent_data_{}", rand::random::<u64>()));
+        cfg
+    }
+
+    #[tokio::test]
+    async fn handle_play_rejects_invalid_magnet_before_starting_session() {
+        let cfg = test_config();
+        let mgr = TorrentManager::new(&cfg);
+        let target = test_target("https://example.com/not-a-magnet", "video/mp4");
+        let resp = mgr
+            .handle_play(Method::GET, &target, &HeaderMap::new())
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(mgr.snapshot()["sessionStarted"] == serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live BitTorrent peers / network access"]
+    async fn streams_range_from_live_magnet() {
+        let cfg = test_config();
+        let data_dir = cfg.torrent_data_dir.clone();
+        let mut evict_cfg = cfg.clone();
+        evict_cfg.torrent_cache_gb = 0.000001; // force cap eviction after streaming
+        let mgr = TorrentManager::new(&evict_cfg);
+        let magnet = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A80%2Fannounce";
+        let target = test_target(magnet, "video/mp4");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=0-1023".parse().unwrap());
+        let resp = mgr.handle_play(Method::GET, &target, &headers).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(body.len(), 1024);
+        // Second Range request hits the already-managed torrent path (no re-resolution).
+        headers.insert(header::RANGE, "bytes=1024-2047".parse().unwrap());
+        let resp2 = mgr.handle_play(Method::GET, &target, &headers).await;
+        assert_eq!(resp2.status(), StatusCode::PARTIAL_CONTENT);
+        let body2 = http_body_util::BodyExt::collect(resp2.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(body2.len(), 1024);
+        assert_ne!(body.to_vec(), body2.to_vec());
+        // Over-cap cleanup must delete the torrent and its files from disk.
+        let removed = mgr.cleanup_now().await;
+        assert_eq!(removed, 1);
+        assert!(!mgr.snapshot()["activeTorrents"].as_u64().unwrap_or(1) > 0);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}

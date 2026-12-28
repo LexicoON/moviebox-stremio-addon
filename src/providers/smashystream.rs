@@ -184,6 +184,7 @@ impl SmashyStreamClient {
                 resource_id: None,
                 is_dash: false,
                 is_hls,
+                is_torrent: false,
                 cdn_rank: 89,
                 known_size: None, extra_headers: Vec::new(), });
         }

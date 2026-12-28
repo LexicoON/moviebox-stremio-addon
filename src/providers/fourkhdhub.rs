@@ -390,6 +390,7 @@ impl FourKhdHubClient {
                 resource_id: None,
                 is_dash: false,
                 is_hls: false,
+                is_torrent: false,
                 cdn_rank: rank_cdn_host(&final_url),
                 known_size: verified_size, extra_headers: Vec::new(), });
         }

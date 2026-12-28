@@ -24,3 +24,10 @@ dramachi_url = "https://api.nodeobjects.com"
 cinemeta_base_url = "https://v3-cinemeta.strem.io"
 hedge_delay_ms = 450
 stream_cache_ttl_secs = 1800
+
+# Embedded torrent streaming (librqbit session starts lazily on first torrent play)
+torrent_enabled = true
+# torrent_http_port = 3031
+torrent_cache_gb = 12
+torrent_max_age_hours = 48
+# torrent_data_dir = "./data/torrents"
