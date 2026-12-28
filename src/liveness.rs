@@ -11,10 +11,14 @@
 //! - unknown (timeout / network error / body unreadable) -> keep, do not cache
 
 use crate::cache::{CacheStore, ResolvedStream};
+use std::sync::Arc;
 use std::time::Duration;
+use tracing::debug;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(3000);
-const TOTAL_DEADLINE: Duration = Duration::from_millis(3400);
+/// How long the response waits for the first probe wave. Keeps fresh stream queries fast
+/// (providers ~5 s + this wave) so AIOStreams-style clients with 10 s timeouts don't drop us.
+const FAST_DEADLINE: Duration = Duration::from_millis(1200);
 const ALIVE_TTL_SECS: u64 = 600;
 const DEAD_TTL_SECS: u64 = 300;
 const MAX_PLAYLIST_BYTES: usize = 16 * 1024;
@@ -182,9 +186,29 @@ pub async fn probe_stream(client: &reqwest::Client, stream: &ResolvedStream) -> 
 
 /// Filters a ranked stream list, removing dead URLs and correcting reported heights with the
 /// real max resolution detected in HLS master playlists. Order is preserved.
+fn store_verdict(cache: &CacheStore, url: &str, liveness: &Liveness, max_height: Option<u32>) {
+    match liveness {
+        Liveness::Alive => {
+            let val = match max_height {
+                Some(h) => format!("1:{h}"),
+                None => "1".to_string(),
+            };
+            cache.put_kv(&cache_key(url), &val, ALIVE_TTL_SECS);
+        }
+        Liveness::Dead => cache.put_kv(&cache_key(url), "0", DEAD_TTL_SECS),
+        Liveness::Unknown => {}
+    }
+}
+
+/// Two-wave validation:
+/// - Wave 1 (blocking, at most `FAST_DEADLINE`): probes every uncached stream in parallel; fast
+///   replies (dead links, HLS masters) are applied immediately to the response.
+/// - Wave 2 (detached task): anything still unresolved is probed with the full `PROBE_TIMEOUT`
+///   and its verdict is written to the kv cache, so the next query for that title shows the
+///   corrected height / drops the dead link without ever slowing down the first answer.
 pub async fn filter_live_streams(
     client: &reqwest::Client,
-    cache: &CacheStore,
+    cache: Arc<CacheStore>,
     streams: Vec<ResolvedStream>,
 ) -> Vec<ResolvedStream> {
     if streams.is_empty() {
@@ -205,30 +229,46 @@ pub async fn filter_live_streams(
         verdicts.push(verdict);
     }
 
+    let mut pending: Vec<ResolvedStream> = Vec::new();
     if !to_probe.is_empty() {
         let futs = to_probe.iter().map(|&i| {
             let client = client.clone();
+            let cache = Arc::clone(&cache);
             let stream = streams[i].clone();
-            async move { (i, probe_stream(&client, &stream).await) }
+            async move {
+                let outcome =
+                    tokio::time::timeout(FAST_DEADLINE, probe_stream(&client, &stream)).await;
+                (i, stream, cache, outcome)
+            }
         });
-        let results = tokio::time::timeout(TOTAL_DEADLINE, futures_util::future::join_all(futs)).await;
-        if let Ok(list) = results {
-            for (i, outcome) in list {
-                verdicts[i] = Some((outcome.liveness, outcome.max_height));
-                match outcome.liveness {
-                    Liveness::Alive => {
-                        let val = match outcome.max_height {
-                            Some(h) => format!("1:{h}"),
-                            None => "1".to_string(),
-                        };
-                        cache.put_kv(&cache_key(&streams[i].url), &val, ALIVE_TTL_SECS);
-                    }
-                    Liveness::Dead => cache.put_kv(&cache_key(&streams[i].url), "0", DEAD_TTL_SECS),
-                    Liveness::Unknown => {}
+        let list = futures_util::future::join_all(futs).await;
+        for (i, stream, cache, outcome) in list {
+            match outcome {
+                Ok(o) => {
+                    verdicts[i] = Some((o.liveness, o.max_height));
+                    store_verdict(&cache, &stream.url, &o.liveness, o.max_height);
                 }
+                Err(_) => pending.push(stream),
             }
         }
-        // On deadline: unresolved streams stay as-is (fail-open).
+        // Wave 2: unresolved streams finish in background and warm the liveness cache.
+        if !pending.is_empty() {
+            let client = client.clone();
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move {
+                let futs = pending.into_iter().map(|stream| {
+                    let client = client.clone();
+                    let cache = Arc::clone(&cache);
+                    async move {
+                        let outcome = probe_stream(&client, &stream).await;
+                        debug!("liveness wave2 {} -> {:?} h={:?}", stream.url, outcome.liveness, outcome.max_height);
+                        store_verdict(&cache, &stream.url, &outcome.liveness, outcome.max_height);
+                    }
+                });
+                futures_util::future::join_all(futs).await;
+            });
+        }
+        // Fail-open: streams that even wave 2 can't resolve keep their provider-estimated height.
     }
 
     streams
@@ -310,7 +350,7 @@ mod tests {
             known_size: Some(9_000_000_000),
             extra_headers: Vec::new(),
         };
-        let out = filter_live_streams(&client, &cache, vec![torrent_stream.clone()]).await;
+        let out = filter_live_streams(&client, Arc::new(cache), vec![torrent_stream.clone()]).await;
         assert_eq!(out.len(), 1);
         assert!(out[0].is_torrent);
         assert_eq!(out[0].url, torrent_stream.url);

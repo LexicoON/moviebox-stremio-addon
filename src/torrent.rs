@@ -31,10 +31,12 @@ use librqbit::{
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
 use tokio::sync::OnceCell;
 use tokio_util::io::ReaderStream;
 use tracing::{debug, info, warn};
@@ -337,6 +339,10 @@ pub struct TorrentManager {
     last_access: DashMap<String, u64>,
     cleanup_runs: AtomicU64,
     cleanup_evicted: AtomicU64,
+    /// Bytes the background warm-ahead pump keeps downloaded beyond the player's position.
+    readahead_bytes: u64,
+    /// Cancel flags for the warm-ahead task of each torrent file currently played.
+    warm_tasks: DashMap<String, Arc<AtomicBool>>,
     session: OnceCell<Arc<Session>>,
 }
 
@@ -352,6 +358,8 @@ impl TorrentManager {
             last_access: DashMap::new(),
             cleanup_runs: AtomicU64::new(0),
             cleanup_evicted: AtomicU64::new(0),
+            readahead_bytes: config.torrent_readahead_mb.saturating_mul(1024 * 1024),
+            warm_tasks: DashMap::new(),
             session: OnceCell::new(),
         }
     }
@@ -393,7 +401,7 @@ impl TorrentManager {
                     ..Default::default()
                 });
                 opts.concurrent_init_limit = Some(4);
-                opts.peer_limit = Some(32);
+                opts.peer_limit = Some(48);
                 let session = Session::new_with_opts(self.data_dir.clone(), opts)
                     .await
                     .map_err(|e| anyhow::anyhow!("failed to start torrent session: {e}"))?;
@@ -616,7 +624,33 @@ impl TorrentManager {
                 );
             }
         };
-        let tail = ReaderStream::with_capacity(limited, 64 * 1024);
+        // Read-ahead pump: keeps `TORRENT_READAHEAD_MB` downloaded ahead of the byte offset the
+        // HTTP response has delivered (even while the player pauses/buffers), so playback does
+        // not sit right at the download edge on high-bitrate files.
+        let player_pos = Arc::new(AtomicU64::new(start + first_n as u64));
+        let warm_key = format!("{key}:{}", selected.index);
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self.warm_tasks.insert(warm_key, Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+        if self.readahead_bytes > 0 {
+            let warm_api = Api::new(Arc::clone(&session), None);
+            tokio::spawn(warm_ahead_loop(
+                warm_api,
+                handle.id(),
+                selected.index,
+                total,
+                start + first_n as u64,
+                self.readahead_bytes,
+                Arc::clone(&player_pos),
+                cancel,
+            ));
+        }
+        let tracked = TrackingReader {
+            inner: limited,
+            pos: Arc::clone(&player_pos),
+        };
+        let tail = ReaderStream::with_capacity(tracked, 64 * 1024);
         let body = Body::from_stream(
             futures_util::stream::iter(std::iter::once(Ok::<bytes::Bytes, std::io::Error>(
                 bytes::Bytes::copy_from_slice(&first[..first_n]),
@@ -720,6 +754,92 @@ impl TorrentManager {
             "cleanupEvicted": self.cleanup_evicted.load(Ordering::Relaxed),
         })
     }
+}
+
+/// AsyncRead adapter that advances a shared byte counter with every byte delivered to the player.
+struct TrackingReader<R> {
+    inner: R,
+    pos: Arc<AtomicU64>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for TrackingReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let n = buf.filled().len().saturating_sub(before);
+            if n > 0 {
+                self.pos.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+/// Background read-ahead pump for an active torrent playback: keeps `readahead` bytes downloaded
+/// sequentially beyond `player_pos` (absolute byte offset the player has actually consumed).
+/// librqbit persists downloaded pieces in its storage, so later reads come from local disk.
+async fn warm_ahead_loop(
+    api: Api,
+    torrent_id: usize,
+    file_id: usize,
+    total: u64,
+    start: u64,
+    readahead: u64,
+    player_pos: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+) {
+    if total == 0 || readahead == 0 || start >= total {
+        return;
+    }
+    let mut stream = match api.api_stream(TorrentIdOrHash::Id(torrent_id), file_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            debug!("warm-ahead disabled for torrent {torrent_id} file {file_id}: {e}");
+            return;
+        }
+    };
+    if stream.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return;
+    }
+    let mut pos = start;
+    let mut buf = vec![0u8; 512 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let player = player_pos.load(Ordering::Relaxed);
+        if player >= total {
+            break;
+        }
+        // Player jumped forward (seek / new range on the same connection): follow it.
+        if pos + 262_144 < player {
+            if stream.seek(std::io::SeekFrom::Start(player)).await.is_err() {
+                break;
+            }
+            pos = player;
+        }
+        let horizon = std::cmp::min(total, player.saturating_add(readahead));
+        if pos >= horizon {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        let want = std::cmp::min(buf.len() as u64, horizon - pos) as usize;
+        match tokio::time::timeout(Duration::from_secs(25), stream.read(&mut buf[..want])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => pos += n as u64,
+            Ok(Err(_)) => break,
+            Err(_) => {
+                // No peers/pieces yet: back off and retry the same offset.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    debug!("warm-ahead finished for torrent {torrent_id} file {file_id} at pos {pos}/{total}");
 }
 
 #[cfg(test)]
@@ -1021,5 +1141,22 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!mgr.snapshot()["activeTorrents"].as_u64().unwrap_or(1) > 0);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn tracking_reader_advances_position() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut w, r) = tokio::io::duplex(64);
+        w.write_all(b"hello world").await.unwrap();
+        drop(w);
+        let pos = Arc::new(AtomicU64::new(0));
+        let mut tr = TrackingReader {
+            inner: r,
+            pos: Arc::clone(&pos),
+        };
+        let mut out = Vec::new();
+        tr.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello world");
+        assert_eq!(pos.load(Ordering::Relaxed), 11);
     }
 }

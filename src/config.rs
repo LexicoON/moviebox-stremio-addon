@@ -116,6 +116,7 @@ struct FileConfig {
     torrent_cache_gb: Option<f64>,
     torrent_max_age_hours: Option<u64>,
     torrent_data_dir: Option<String>,
+    torrent_readahead_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +202,8 @@ pub struct AppConfig {
     pub torrent_max_age_hours: u64,
     /// Directory where torrent payloads are written (defaults to `<SQLITE_PATH dir>/torrents`).
     pub torrent_data_dir: PathBuf,
+    /// Bytes kept downloaded ahead of the player's read position while a torrent plays.
+    pub torrent_readahead_mb: u64,
 }
 
 impl AppConfig {
@@ -625,6 +628,10 @@ impl AppConfig {
             .or(file_cfg.torrent_data_dir)
             .map(PathBuf::from)
             .unwrap_or_else(|| sqlite_path_parent_torrents(&sqlite_path));
+        let torrent_readahead_mb = parse_env_u64("TORRENT_READAHEAD_MB")?
+            .or(file_cfg.torrent_readahead_mb)
+            .unwrap_or(48)
+            .clamp(0, 512);
 
         Ok(Self {
             secret_key,
@@ -703,6 +710,7 @@ impl AppConfig {
             torrent_cache_gb,
             torrent_max_age_hours,
             torrent_data_dir,
+            torrent_readahead_mb,
         })
     }
 
@@ -786,6 +794,7 @@ impl AppConfig {
             torrent_cache_gb: 12.0,
             torrent_max_age_hours: 48,
             torrent_data_dir,
+            torrent_readahead_mb: 48,
         }
     }
 }

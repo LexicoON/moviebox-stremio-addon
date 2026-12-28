@@ -282,7 +282,7 @@ impl ProviderHub {
             self.config.hindi_only,
         );
         let ranked = if self.config.validate_streams_live && !self.config.direct_link_mode {
-            crate::liveness::filter_live_streams(&self.api_client, &self.cache, ranked).await
+            crate::liveness::filter_live_streams(&self.api_client, Arc::clone(&self.cache), ranked).await
         } else {
             ranked
         };
