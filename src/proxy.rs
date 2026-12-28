@@ -6,6 +6,7 @@ use crate::providers::fourkhdhub::validate_playback_url;
 use crate::providers::moviebox::MOVIEBOX_USER_AGENT;
 use crate::providers::{origin_from_url, stable_target_id};
 use crate::security::{now_unix_secs, sanitize_url_for_log, TokenError, TokenKind, TokenSigner};
+use crate::torrent::TorrentManager;
 use anyhow::{anyhow, Result};
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -40,6 +41,8 @@ pub struct ProxyManager {
     hls_manifest_cache: DashMap<String, (String, u64)>,
     playlist_locks: DashMap<String, Arc<Mutex<()>>>,
     hls_seg_sem: Arc<Semaphore>,
+    /// Embedded torrent engine (None when TORRENT_ENABLED=false or in minimal test setups).
+    torrents: Option<Arc<TorrentManager>>,
 }
 
 struct UpstreamProbe {
@@ -115,6 +118,26 @@ impl ProxyManager {
         probe_client: reqwest::Client,
         metrics: Arc<ProviderMetrics>,
     ) -> Arc<Self> {
+        Self::new_with_clients_and_torrents(
+            config,
+            cache,
+            signer,
+            stream_client,
+            probe_client,
+            metrics,
+            None,
+        )
+    }
+
+    pub fn new_with_clients_and_torrents(
+        config: Arc<AppConfig>,
+        cache: Arc<CacheStore>,
+        signer: TokenSigner,
+        stream_client: reqwest::Client,
+        probe_client: reqwest::Client,
+        metrics: Arc<ProviderMetrics>,
+        torrents: Option<Arc<TorrentManager>>,
+    ) -> Arc<Self> {
         let hls_cap = config.hls_max_concurrent_segs.max(1);
         let mgr = Arc::new(Self {
             config,
@@ -131,9 +154,14 @@ impl ProxyManager {
             hls_manifest_cache: DashMap::new(),
             playlist_locks: DashMap::new(),
             hls_seg_sem: Arc::new(Semaphore::new(hls_cap)),
+            torrents,
         });
         mgr.spawn_reaper();
         mgr
+    }
+
+    pub fn torrent_snapshot(&self) -> Option<serde_json::Value> {
+        self.torrents.as_ref().map(|t| t.snapshot())
     }
 
     pub fn hls_available_permits(&self) -> usize {
@@ -225,6 +253,12 @@ impl ProxyManager {
         public_base: &str,
     ) -> Response {
         if self.config.direct_link_mode {
+            // Torrents still need the embedded engine even when zero-egress direct links are on.
+            if let Ok(target) = self.verify_and_resolve(token, TokenKind::Play) {
+                if target.is_torrent {
+                    return self.dispatch_torrent(method, &target, headers).await;
+                }
+            }
             return error_response(
                 StatusCode::FORBIDDEN,
                 "Zero-egress DIRECT_LINK_MODE is enabled; proxy disabled",
@@ -235,6 +269,9 @@ impl ProxyManager {
             Err(resp) => return resp,
         };
 
+        if target.is_torrent {
+            return self.dispatch_torrent(method, &target, headers).await;
+        }
         if target.is_dash {
             return self.handle_dash_manifest(&target, public_base).await;
         }
@@ -301,6 +338,21 @@ impl ProxyManager {
 
         let stream = stream_session_range(session, start, end);
         builder.body(Body::from_stream(stream)).unwrap()
+    }
+
+    async fn dispatch_torrent(
+        &self,
+        method: Method,
+        target: &RegisteredTarget,
+        headers: &HeaderMap,
+    ) -> Response {
+        match self.torrents.as_ref() {
+            Some(torrents) => torrents.handle_play(method, target, headers).await,
+            None => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Torrent streaming is disabled on this server (TORRENT_ENABLED=false)",
+            ),
+        }
     }
 
     pub async fn handle_subtitle(&self, token: &str) -> Response {
@@ -649,6 +701,8 @@ impl ProxyManager {
                 filename: None,
                 is_dash: false,
                 is_hls,
+                is_torrent: false,
+                torrent_file_index: None,
                 media_key: parent.media_key.clone(),
                 season: parent.season,
                 episode: parent.episode,
@@ -767,6 +821,8 @@ impl ProxyManager {
                 filename: None,
                 is_dash: false,
                 is_hls: false,
+                is_torrent: false,
+                torrent_file_index: None,
                 media_key: parent.media_key.clone(),
                 season: parent.season,
                 episode: parent.episode,
@@ -798,6 +854,8 @@ impl ProxyManager {
             filename: None,
             is_dash: false,
             is_hls: false,
+            is_torrent: false,
+            torrent_file_index: None,
             media_key: parent.media_key.clone(),
             season: parent.season,
             episode: parent.episode,
@@ -832,7 +890,7 @@ impl ProxyManager {
         let Some(target) = self.cache.get_target(target_id) else {
             return;
         };
-        if target.is_dash {
+        if target.is_dash || target.is_torrent {
             return;
         }
         if target.is_hls || target.upstream_url.to_ascii_lowercase().contains(".m3u8") {

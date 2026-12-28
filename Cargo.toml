@@ -16,6 +16,7 @@ dotenvy = "0.15"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls", "http-api-client"] }
 lru = "0.12"
 md-5 = "0.10"
 rand = "0.8"

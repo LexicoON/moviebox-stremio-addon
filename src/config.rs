@@ -111,6 +111,11 @@ struct FileConfig {
     hedge_delay_ms: Option<u64>,
     stream_cache_ttl_secs: Option<u64>,
     allow_insecure_test_upstream: Option<bool>,
+    torrent_enabled: Option<bool>,
+    torrent_http_port: Option<u16>,
+    torrent_cache_gb: Option<f64>,
+    torrent_max_age_hours: Option<u64>,
+    torrent_data_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +191,16 @@ pub struct AppConfig {
     pub hedge_delay_ms: u64,
     pub stream_cache_ttl_secs: u64,
     pub allow_insecure_test_upstream: bool,
+    /// Embedded torrent streaming (librqbit session is started lazily on first torrent play).
+    pub torrent_enabled: bool,
+    /// Reserved for rqbit's standalone HTTP API; the addon serves torrent ranges in-process.
+    pub torrent_http_port: u16,
+    /// Soft cap for downloaded torrent data (`TORRENT_CACHE_GB`).
+    pub torrent_cache_gb: f64,
+    /// Torrents untouched for longer than this are deleted with their files.
+    pub torrent_max_age_hours: u64,
+    /// Directory where torrent payloads are written (defaults to `<SQLITE_PATH dir>/torrents`).
+    pub torrent_data_dir: PathBuf,
 }
 
 impl AppConfig {
@@ -592,6 +607,25 @@ impl AppConfig {
             .or(file_cfg.allow_insecure_test_upstream)
             .unwrap_or(false);
 
+        let torrent_enabled = parse_env_bool("TORRENT_ENABLED")?
+            .or(file_cfg.torrent_enabled)
+            .unwrap_or(true);
+        let torrent_http_port = parse_env_u16("TORRENT_HTTP_PORT")?
+            .or(file_cfg.torrent_http_port)
+            .unwrap_or(3031);
+        let torrent_cache_gb = parse_env_f64("TORRENT_CACHE_GB")?
+            .or(file_cfg.torrent_cache_gb)
+            .unwrap_or(12.0)
+            .clamp(0.5, 1024.0);
+        let torrent_max_age_hours = parse_env_u64("TORRENT_MAX_AGE_HOURS")?
+            .or(file_cfg.torrent_max_age_hours)
+            .unwrap_or(48)
+            .clamp(1, 24 * 365);
+        let torrent_data_dir = env_non_empty("TORRENT_DATA_DIR")
+            .or(file_cfg.torrent_data_dir)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| sqlite_path_parent_torrents(&sqlite_path));
+
         Ok(Self {
             secret_key,
             stream_signing_secret,
@@ -664,11 +698,17 @@ impl AppConfig {
             hedge_delay_ms,
             stream_cache_ttl_secs,
             allow_insecure_test_upstream,
+            torrent_enabled,
+            torrent_http_port,
+            torrent_cache_gb,
+            torrent_max_age_hours,
+            torrent_data_dir,
         })
     }
 
     /// Safe configuration constructor for automated tests.
     pub fn for_test(secret_key: impl Into<String>, sqlite_path: PathBuf) -> Self {
+        let torrent_data_dir = sqlite_path_parent_torrents(&sqlite_path);
         Self {
             secret_key: secret_key.into(),
             stream_signing_secret: None,
@@ -741,8 +781,21 @@ impl AppConfig {
             hedge_delay_ms: 250,
             stream_cache_ttl_secs: 3600,
             allow_insecure_test_upstream: true,
+            torrent_enabled: false,
+            torrent_http_port: 3031,
+            torrent_cache_gb: 12.0,
+            torrent_max_age_hours: 48,
+            torrent_data_dir,
         }
     }
+}
+
+fn sqlite_path_parent_torrents(sqlite_path: &Path) -> PathBuf {
+    sqlite_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("torrents")
 }
 
 fn parse_host_list(

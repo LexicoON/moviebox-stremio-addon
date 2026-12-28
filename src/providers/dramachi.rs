@@ -279,6 +279,7 @@ impl DramachiClient {
                 resource_id: Some(fid),
                 is_dash: false,
                 is_hls: false,
+                is_torrent: false,
                 cdn_rank: 88,
                 known_size: None, extra_headers: Vec::new(), });
         }

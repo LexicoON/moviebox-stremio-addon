@@ -561,11 +561,13 @@ fn format_stremio_stream_inner(
         "Vidora" => "VD",
         "Catflix" => "CF",
         "Miruro" => "MR",
+        "HackTorrent" => "HT",
         other => other,
     };
 
+    let torrent_badge = if stream.is_torrent { "🧲 " } else { "" };
     let name = format!(
-        "{speed_icon} {short_prov} • {res_badge}\n{} • {audio_badge}",
+        "{speed_icon} {torrent_badge}{short_prov} • {res_badge}\n{} • {audio_badge}",
         stream.codec
     );
 
@@ -598,9 +600,14 @@ fn format_stremio_stream_inner(
         .map(|f| format!("\n📄 {f}"))
         .unwrap_or_default();
 
+    let provider_badge = if stream.is_torrent {
+        format!("🧲 {}", stream.provider)
+    } else {
+        stream.provider.clone()
+    };
     let description = format!(
         "{} ({}) • {} + {}{size_part}{webos_ok}{filename_line}",
-        stream.provider, stream.format, stream.codec, stream.audio_codec
+        provider_badge, stream.format, stream.codec, stream.audio_codec
     );
 
     let binge_group = explicit_binge_group.unwrap_or_else(|| {

@@ -937,6 +937,7 @@ impl MovieBoxClient {
                     resource_id: if rid.is_empty() { None } else { Some(rid.clone()) },
                     is_dash,
                     is_hls: false,
+                    is_torrent: false,
                     cdn_rank: 95,
                     known_size: None, extra_headers: Vec::new(), });
             }
@@ -963,6 +964,7 @@ impl MovieBoxClient {
                             resource_id: if rid.is_empty() { None } else { Some(rid) },
                             is_dash: true,
                             is_hls: false,
+                            is_torrent: false,
                             cdn_rank: 82,
                             known_size: None, extra_headers: Vec::new(), });
                     }

@@ -223,7 +223,10 @@ impl ProviderHub {
         ));
 
         let has_remote_cfg = config.remote_config_url.is_some();
-        let latam = Arc::new(LatamClient::new(api_client.clone(), allow_insecure));
+        let latam = Arc::new(
+            LatamClient::new(api_client.clone(), allow_insecure)
+                .with_torrents(config.torrent_enabled),
+        );
         Self {
             config,
             cache,
@@ -306,7 +309,7 @@ impl ProviderHub {
                 ));
             } else {
                 let (target_id, play_url) = self.register_and_sign_stream(&stream, content, base_url);
-                if top_target_id.is_none() && !stream.is_dash {
+                if top_target_id.is_none() && !stream.is_dash && !stream.is_torrent {
                     top_target_id = Some(target_id);
                 }
                 out.push(format_stremio_stream_for_content(
@@ -848,12 +851,19 @@ impl ProviderHub {
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
             .unwrap_or_default();
 
-        let is_hls = stream.is_hls
-            || stream.format.eq_ignore_ascii_case("HLS")
-            || stream.format.eq_ignore_ascii_case("M3U8")
-            || stream.url.to_ascii_lowercase().contains(".m3u8");
+        let is_hls = !stream.is_torrent
+            && (stream.is_hls
+                || stream.format.eq_ignore_ascii_case("HLS")
+                || stream.format.eq_ignore_ascii_case("M3U8")
+                || stream.url.to_ascii_lowercase().contains(".m3u8"));
 
-        let mime_type = if stream.is_dash {
+        let mime_type = if stream.is_torrent {
+            if stream.format.eq_ignore_ascii_case("MP4") {
+                "video/mp4".to_string()
+            } else {
+                "video/x-matroska".to_string()
+            }
+        } else if stream.is_dash {
             "application/dash+xml".to_string()
         } else if is_hls {
             "application/vnd.apple.mpegurl".to_string()
@@ -875,6 +885,8 @@ impl ProviderHub {
             filename: stream.filename.clone(),
             is_dash: stream.is_dash,
             is_hls,
+            is_torrent: stream.is_torrent,
+            torrent_file_index: None,
             media_key: Some(content.imdb_id.clone()),
             season: content.season,
             episode: content.episode,
@@ -912,6 +924,8 @@ impl ProviderHub {
             filename: None,
             is_dash: false,
             is_hls: false,
+            is_torrent: false,
+            torrent_file_index: None,
             media_key: None,
             season: None,
             episode: None,
@@ -980,7 +994,7 @@ fn is_catalog_miss(err: &anyhow::Error) -> bool {
 /// or `Cookie` headers (and are not DASH `.mpd` manifests), so Stremio's native player can fetch
 /// them directly without proxying video bandwidth through our server.
 pub fn is_direct_link_safe(stream: &ResolvedStream, allow_insecure_test_upstream: bool) -> bool {
-    if stream.is_dash {
+    if stream.is_dash || stream.is_torrent {
         return false;
     }
     let has_referer = stream

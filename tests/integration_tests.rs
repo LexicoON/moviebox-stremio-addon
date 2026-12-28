@@ -235,6 +235,7 @@ fn test_global_english_first_ranking_and_subtitle_sorting() {
             resource_id: None,
             is_dash: false,
             is_hls: false,
+            is_torrent: false,
             cdn_rank: 95,
             known_size: None, extra_headers: Vec::new(), }
     };
@@ -710,6 +711,8 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
         filename: Some("test.mp4".to_string()),
         is_dash: false,
         is_hls: false,
+        is_torrent: false,
+        torrent_file_index: None,
         media_key: None,
         season: None,
         episode: None,
@@ -859,6 +862,8 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
         filename: None,
         is_dash: true,
         is_hls: false,
+        is_torrent: false,
+        torrent_file_index: None,
         media_key: None,
         season: None,
         episode: None,
@@ -920,6 +925,8 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
         filename: None,
         is_dash: true,
         is_hls: false,
+        is_torrent: false,
+        torrent_file_index: None,
         media_key: None,
         season: None,
         episode: None,
@@ -1041,6 +1048,8 @@ async fn test_hedged_host_pool_failover_and_idle_reap() {
         filename: None,
         is_dash: false,
         is_hls: false,
+        is_torrent: false,
+        torrent_file_index: None,
         media_key: None,
         season: None,
         episode: None,
@@ -1142,6 +1151,8 @@ async fn test_zero_rtt_known_size_and_concurrent_probe_coalescing() {
         filename: Some("ep.mkv".to_string()),
         is_dash: false,
         is_hls: false,
+        is_torrent: false,
+        torrent_file_index: None,
         media_key: None,
         season: None,
         episode: None,
@@ -1555,6 +1566,8 @@ async fn test_phase1_phase3_zero_copy_hls_ephemeral_ram_and_metrics() {
         filename: None,
         is_dash: false,
         is_hls: true,
+        is_torrent: false,
+        torrent_file_index: None,
         media_key: None,
         season: None,
         episode: None,
@@ -1880,6 +1893,7 @@ async fn test_phase2_new_provider_parsers_and_consumet() {
         resource_id: None,
         is_dash: false,
         is_hls: true,
+        is_torrent: false,
         cdn_rank: 115,
         known_size: None, extra_headers: Vec::new(), };
     let mut mb_stream = mr_stream.clone();
@@ -2024,6 +2038,7 @@ async fn test_aniwatch_superembed_smashystream_and_direct_link_mode() {
             resource_id: None,
             is_dash,
             is_hls: url.ends_with(".m3u8"),
+            is_torrent: false,
             cdn_rank: 95,
             known_size: None, extra_headers: Vec::new(), }
     };
@@ -2351,6 +2366,7 @@ fn test_sanitize_media_url_workers_rank_dramachi_match_and_not_web_ready() {
         resource_id: None,
         is_dash: false,
         is_hls: false,
+        is_torrent: false,
         cdn_rank: 84,
         known_size: None, extra_headers: Vec::new(), };
 
@@ -2583,6 +2599,7 @@ async fn test_swr_single_dramachi_title_fetch_and_direct_mode_prewarm() {
             resource_id: None,
             is_dash: false,
             is_hls: false,
+            is_torrent: false,
             cdn_rank: 88,
             known_size: None, extra_headers: Vec::new(), }],
         subtitles: Vec::new(),
@@ -2653,6 +2670,7 @@ fn test_canonical_audio_labels_and_aio_filename_hint() {
         resource_id: None,
         is_dash: fmt == "DASH",
         is_hls: false,
+        is_torrent: false,
         cdn_rank: 95,
         known_size: None, extra_headers: Vec::new(), };
 
@@ -2732,4 +2750,91 @@ fn test_canonical_audio_labels_and_aio_filename_hint() {
         None,
     );
     assert!(no_hint.behavior_hints.as_ref().unwrap().filename.is_none());
+}
+
+#[tokio::test]
+async fn torrent_play_target_routes_to_torrent_engine_and_503_when_disabled() {
+    let secret = "torrent_route_test_secret_9999";
+    let (router, state, db_path) = build_test_app(secret, |_cfg| {});
+    let target_id = "play_magnet_route_1";
+    state.cache.register_target(moviebox_stremio_addon::cache::RegisteredTarget {
+        id: target_id.to_string(),
+        upstream_url: "magnet:?xt=urn:btih:452A779504892333BCE4270819A5910653292C16&dn=Movie.1080p.mkv".to_string(),
+        allowed_host: String::new(),
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        mime_type: "video/x-matroska".to_string(),
+        filename: Some("Movie.1080p.mkv".to_string()),
+        is_dash: false,
+        is_hls: false,
+        is_torrent: true,
+        torrent_file_index: None,
+        media_key: None,
+        season: None,
+        episode: None,
+        expires_at: now_unix_secs() + 3600,
+        known_size: None,
+        extra_headers: Vec::new(),
+    });
+    let token = state.hub.signer.sign(TokenKind::Play, target_id, 3600);
+    let resp = router
+        .clone()
+        .oneshot(Request::builder().uri(format!("/play/{token}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    // The test app has no TorrentManager attached (TORRENT_ENABLED=false) and must not try to
+    // HTTP-proxy the magnet as if it were a media URL.
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("Torrent streaming is disabled"));
+
+    // Torrent streams must never be emitted as direct links (magnets are not playable by players).
+    let torrent_stream = ResolvedStream {
+        provider: "HackTorrent".to_string(),
+        url: "magnet:?xt=urn:btih:452A779504892333BCE4270819A5910653292C16".to_string(),
+        format: "MKV".to_string(),
+        codec: "H.264".to_string(),
+        audio_codec: "AAC".to_string(),
+        audio_language: "Latino".to_string(),
+        is_hindi: false,
+        is_dual_audio: true,
+        height: 1080,
+        file_size: Some(9_000_000_000),
+        filename: Some("Movie.1080p.mkv".to_string()),
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        resource_id: None,
+        is_dash: false,
+        is_hls: false,
+        is_torrent: true,
+        cdn_rank: 70,
+        known_size: Some(9_000_000_000),
+        extra_headers: Vec::new(),
+    };
+    assert!(!moviebox_stremio_addon::providers::is_direct_link_safe(&torrent_stream, true));
+    let formatted = moviebox_stremio_addon::providers::ranking::format_stremio_stream_for_content(
+        &torrent_stream,
+        "https://x/play/tok".into(),
+        false,
+        "movie",
+        "tt0133093",
+        None,
+        None,
+        Some("Matrix"),
+        Some(1999),
+    );
+    assert!(formatted.name.contains("🧲 HT"), "torrent badge name: {}", formatted.name);
+    assert!(formatted.name.contains("1080p"));
+    assert!(
+        formatted.description.contains("🧲 HackTorrent"),
+        "torrent badge description: {}",
+        formatted.description
+    );
+    let fname = formatted.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
+    assert!(fname.contains("1080p") && fname.ends_with("-HT.mkv"), "filename hint: {fname}");
+    let _ = std::fs::remove_file(&db_path);
 }

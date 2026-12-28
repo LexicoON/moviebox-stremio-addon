@@ -67,6 +67,7 @@ impl LatamCtx {
 pub struct LatamClient {
     pub ctx: LatamCtx,
     enabled: bool,
+    torrents_enabled: bool,
 }
 
 impl LatamClient {
@@ -74,7 +75,17 @@ impl LatamClient {
         let enabled = std::env::var("LATAM_DISABLED")
             .map(|v| v != "1")
             .unwrap_or(true);
-        LatamClient { ctx: LatamCtx::new(client, allow_insecure), enabled }
+        LatamClient {
+            ctx: LatamCtx::new(client, allow_insecure),
+            enabled,
+            torrents_enabled: true,
+        }
+    }
+
+    /// Enables/disables torrent-only sites (HackTorrent) based on `TORRENT_ENABLED`.
+    pub fn with_torrents(mut self, enabled: bool) -> Self {
+        self.torrents_enabled = enabled;
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -116,7 +127,16 @@ impl LatamClient {
             }
         }
 
-        let streams = sites::run_all(&client, allow_insecure, &lmeta, season, episode, INTERNAL_DEADLINE).await;
+        let streams = sites::run_all_with_torrents(
+            &client,
+            allow_insecure,
+            &lmeta,
+            season,
+            episode,
+            INTERNAL_DEADLINE,
+            self.torrents_enabled,
+        )
+        .await;
 
         // Dedup by final URL.
         let mut seen = std::collections::HashSet::new();
@@ -176,6 +196,7 @@ pub fn resolved_from_direct(
         resource_id: None,
         is_dash: false,
         is_hls,
+        is_torrent: false,
         cdn_rank,
         known_size: None,
         extra_headers,
