@@ -185,6 +185,24 @@ fn set_if_missing<T: Into<Value>>(meta: &mut Value, key: &str, val: Option<T>) {
     }
 }
 
+/// TMDB (es-MX) frequently returns untranslated episode names like "Episodio 12"/"Episode 3";
+/// those must never replace a real episode title coming from Cinemeta.
+fn is_generic_episode_name(name: &str) -> bool {
+    let l = name.trim().to_lowercase();
+    if l.is_empty() {
+        return true;
+    }
+    for p in ["episodio", "episode", "capítulo", "capitulo", "chapter", "ep.", "ep "] {
+        if let Some(rest) = l.strip_prefix(p) {
+            let r = rest.trim();
+            if !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn iso_ts(date: Option<&str>) -> Option<String> {
     let d = date?.trim();
     if d.is_empty() {
@@ -1017,16 +1035,21 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
                     v["thumbnail"] = json!(tc);
                 }
                 if let Some(ep) = mapped_ep.as_ref() {
-                    // TMDB still (w780) when available; without titlecard/ТMDB still -> Cinemeta thumb.
-                    if v.get("thumbnail").map(empty).unwrap_or(true) {
+                    // Without a MediUX titlecard, prefer the TMDB still (w780) over the old
+                    // Cinemeta/Metahub episode thumbnail; keep Cinemeta's if TMDB has none.
+                    let has_titlecard = v.get("thumbnail").map(|u| u.as_str().map(|s| s.contains("img.mediux.io")).unwrap_or(false)).unwrap_or(false);
+                    if !has_titlecard {
                         if let Some(st) = img(ep.get("still_path"), "w780") {
                             v["thumbnail"] = json!(st);
                         }
                     }
-                    // Spanish LATAM episode title/overview when TMDB has them.
+                    // Spanish LATAM episode title when TMDB has a real one (never the generic
+                    // "Episodio N" placeholder over a good Cinemeta title).
                     if let Some(nm) = ep["name"].as_str().filter(|s| !s.trim().is_empty()) {
-                        v["title"] = json!(nm);
-                        if !v.get("name").map(|x| x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)).unwrap_or(false) {
+                        let existing_title = v["title"].as_str().unwrap_or("");
+                        let has_good_title = !existing_title.trim().is_empty() && !is_generic_episode_name(existing_title);
+                        if !is_generic_episode_name(nm) || !has_good_title {
+                            v["title"] = json!(nm);
                             v["name"] = json!(nm);
                         }
                     }
@@ -1189,6 +1212,35 @@ mod tests {
         ]);
         assert_eq!(pick_image(Some(&logos), ImageKind::Logo, false).as_deref(), Some("/l_es.png"));
         assert_eq!(pick_titled_image(Some(&imgs), ImageKind::Poster).as_deref(), Some("/en.jpg"));
+    }
+
+    #[test]
+    fn generic_tmdb_episode_names_do_not_override_real_titles() {
+        let base = json!({
+            "id": "tt6", "type": "series", "name": "Show",
+            "videos": [
+                {"id": "tt6:1:1", "name": "Pilot", "season": 1, "episode": 1, "thumbnail": "https://episodes.metahub.space/tt6/1/1/w780.jpg"},
+                {"id": "tt6:1:2", "name": "Second", "season": 1, "episode": 2}
+            ]
+        });
+        let mut episodes = HashMap::new();
+        episodes.insert((1u32, 1u32), json!({"name": "Episodio 1", "overview": "ov", "still_path": "/s1.jpg"}));
+        episodes.insert((1u32, 2u32), json!({"name": "Dos", "overview": "ov2", "still_path": "/s2.jpg"}));
+        let tmdb = TmdbStuff {
+            tmdb_id: 6,
+            details: json!({"name": "Show"}),
+            season_posters: HashMap::new(),
+            episodes,
+            certification: None,
+            anime_poster: None,
+            images: json!({}),
+        };
+        let meta = merge_meta(base, "series", "tt6", Some(&tmdb), None);
+        let v = meta["videos"].as_array().unwrap();
+        // generic TMDB name does not replace the real title, but the TMDB still wins as thumbnail
+        assert_eq!(v[0]["title"], "Pilot");
+        assert_eq!(v[0]["thumbnail"], "https://image.tmdb.org/t/p/w780/s1.jpg");
+        assert_eq!(v[1]["title"], "Dos");
     }
 
     #[test]
