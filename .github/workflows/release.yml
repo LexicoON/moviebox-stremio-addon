@@ -2,11 +2,14 @@ name: Build & Release
 
 on:
   push:
-    branches: ["main"]
     tags: ["v*"]
   release:
     types: [published]
   workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -25,6 +28,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mbx-rust
+          cache-targets: "true"
+          save-if: startsWith(github.ref, 'refs/tags/v')
       - name: Run cargo test
         run: cargo test --all-targets
 
@@ -36,14 +43,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
-            asset_label: linux-x86_64-musl
-            archive: tar.gz
-            method: zigbuild
-          - target: x86_64-pc-windows-gnu
-            asset_label: windows-x86_64
-            archive: exe
-            method: mingw
+          # Solo Android/Termux aarch64: es el binario que usa el A25. El resto de plataformas
+          # se puede volver a agregar aquí si algún día hace falta (desktop Windows/Linux).
           - target: aarch64-linux-android
             asset_label: android-aarch64
             archive: tar.gz
@@ -58,6 +59,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          shared-key: mbx-rust
+          cache-targets: "true"
+          save-if: startsWith(github.ref, 'refs/tags/v')
 
       - name: Install Zig & cargo-zigbuild (Linux musl)
         if: matrix.method == 'zigbuild'

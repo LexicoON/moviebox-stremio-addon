@@ -29,6 +29,95 @@ fn empty(v: &Value) -> bool {
     }
 }
 
+/// Score a TMDB image: Spanish text wins (LATAM friendly), then textless, then English, then
+/// others; burn in community rating and resolution so the prettiest/highest-quality artwork wins.
+fn score_image(img: &Value) -> i32 {
+    let lang = img["iso_639_1"].as_str().unwrap_or("");
+    let mut s: i32 = match lang {
+        "es" | "es-MX" | "es-ES" => 100,
+        "" => 70,
+        "en" => 50,
+        _ => 20,
+    };
+    s += (img["vote_average"].as_f64().unwrap_or(0.0) * 10.0) as i32;
+    let w = img["width"].as_u64().unwrap_or(0);
+    if w >= 1000 {
+        s += 10;
+    } else if w >= 500 {
+        s += 5;
+    }
+    if img["aspect_ratio"].as_f64().map(|a| (a - 1.5).abs() < 0.35).unwrap_or(true) {
+        s += 5;
+    }
+    s
+}
+
+/// Pick the best `file_path` out of a TMDB `images[]` array.
+fn pick_image(images: Option<&Value>) -> Option<String> {
+    let arr = images?.as_array()?;
+    arr.iter()
+        .filter(|i| i["file_path"].as_str().map(|p| !p.is_empty()).unwrap_or(false))
+        .max_by_key(|i| score_image(i))
+        .and_then(|i| i["file_path"].as_str().map(|p| p.to_string()))
+}
+
+/// Jikan (MyAnimeList, free, no key): anime cover artwork that the community prefers.
+async fn fetch_jikan_poster(client: &reqwest::Client, title: &str, year: Option<u16>) -> Option<String> {
+    let q: String = url::form_urlencoded::byte_serialize(title.as_bytes()).collect();
+    let url = format!("https://api.jikan.moe/v4/anime?q={q}&limit=5&sfw");
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&resp.text().await.ok()?).ok()?;
+    let mut best: Option<(i32, String)> = None;
+    for it in v["data"].as_array()? {
+        let names = [
+            it["title"].as_str(),
+            it["title_english"].as_str(),
+            it["title_japanese"].as_str(),
+        ];
+        let mut score = names
+            .iter()
+            .flatten()
+            .map(|n| crate::providers::moviebox::title_similarity_score(title, n))
+            .max()
+            .unwrap_or(0);
+        if score < 75 {
+            continue;
+        }
+        if let (Some(wy), Some(ry)) = (
+            year,
+            it.pointer("/aired/prop/from/year").and_then(|y| y.as_u64()).map(|y| y as u16),
+        ) {
+            if wy == ry {
+                score += 20;
+            } else if wy.abs_diff(ry) <= 1 {
+                score += 8;
+            } else {
+                score -= 40;
+            }
+        }
+        let cover = it
+            .pointer("/images/webp/large_image_url")
+            .or_else(|| it.pointer("/images/jpg/large_image_url"))
+            .and_then(|u| u.as_str())
+            .map(|u| u.to_string());
+        if let Some(cover) = cover {
+            if score > 40 && best.as_ref().map(|(sc, _)| score > *sc).unwrap_or(true) {
+                best = Some((score, cover));
+            }
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
 fn set_if_missing<T: Into<Value>>(meta: &mut Value, key: &str, val: Option<T>) {
     let Some(val) = val else { return };
     let val: Value = val.into();
@@ -141,11 +230,13 @@ async fn fetch_cinemeta(client: &reqwest::Client, media_type: &str, id: &str) ->
 
 struct TmdbStuff {
     details: Value,
-    /// season_number -> poster url
+    /// season_number -> poster url (TMDB season images preferred, else TMDB default poster)
     season_posters: HashMap<u32, String>,
     /// (season, episode) -> TMDB episode object
     episodes: HashMap<(u32, u32), Value>,
     certification: Option<String>,
+    /// AniList/MAL (Jikan) cover for anime titles, usually the community-preferred artwork.
+    anime_poster: Option<String>,
 }
 
 async fn fetch_tmdb(
@@ -179,7 +270,7 @@ async fn fetch_tmdb(
     let mut seasons_to_fetch: Vec<u32> = Vec::new();
     if let Some(arr) = details.get("seasons").and_then(|s| s.as_array()) {
         for s in arr {
-            if let (Some(n), Some(p)) = (s["season_number"].as_u64(), img(s.get("poster_path"), "w342")) {
+            if let (Some(n), Some(p)) = (s["season_number"].as_u64(), img(s.get("poster_path"), "w780")) {
                 season_posters.insert(n as u32, p);
             }
         }
@@ -205,18 +296,37 @@ async fn fetch_tmdb(
     if !seasons_to_fetch.is_empty() {
         let futs = stream::iter(seasons_to_fetch.into_iter().map(|sn| {
             let path = format!("/tv/{tmdb_id}/season/{sn}");
-            async move { (sn, tmdb_get(client, api_key, token, &path, "").await) }
+            let img_path = format!("/tv/{tmdb_id}/season/{sn}/images");
+            async move {
+                // Season details (episodes) + season images (Spanish poster preferred) in parallel.
+                let (season, images) = tokio::join!(
+                    tmdb_get(client, api_key, token, &path, ""),
+                    tmdb_get(client, api_key, token, &img_path, "include_image_language=es,es-MX,en,null"),
+                );
+                (sn, season, images)
+            }
         }))
         .buffer_unordered(6)
         .collect::<Vec<_>>()
         .await;
-        for (sn, season) in futs {
-            if let Some(eps) = season.as_ref().and_then(|s| s.get("episodes")).and_then(|e| e.as_array()) {
-                for ep in eps {
-                    if let Some(en) = ep["episode_number"].as_u64() {
-                        episodes.insert((sn, en as u32), ep.clone());
+        for (sn, season, images) in futs {
+            if let Some(season) = season.as_ref() {
+                if let Some(eps) = season.get("episodes").and_then(|e| e.as_array()) {
+                    for ep in eps {
+                        if let Some(en) = ep["episode_number"].as_u64() {
+                            episodes.insert((sn, en as u32), ep.clone());
+                        }
                     }
                 }
+            }
+            // Best localized season poster from the season images endpoint (falls back to the
+            // language-neutral poster from the show details already stored above).
+            if let Some(p) = images
+                .as_ref()
+                .and_then(|i| pick_image(i.get("posters")))
+                .and_then(|f| img(Some(&json!(f)), "w780"))
+            {
+                season_posters.insert(sn, p);
             }
         }
     }
@@ -245,11 +355,35 @@ async fn fetch_tmdb(
         });
     }
 
+    // Anime: prefer the MyAnimeList cover (community-curated artwork) when we can match it.
+    let is_anime = details["original_language"].as_str() == Some("ja")
+        && details["genres"]
+            .as_array()
+            .map(|g| g.iter().any(|x| x["name"].as_str() == Some("Animation")))
+            .unwrap_or(false);
+    let anime_poster = if is_anime {
+        let title = details["name"]
+            .as_str()
+            .or(details["original_name"].as_str())
+            .or(details["title"].as_str())
+            .unwrap_or("");
+        let year = year_of(details["first_air_date"].as_str().or(details["release_date"].as_str()))
+            .and_then(|y| y.parse::<u16>().ok());
+        if title.trim().is_empty() {
+            None
+        } else {
+            fetch_jikan_poster(client, title, year).await
+        }
+    } else {
+        None
+    };
+
     Some(TmdbStuff {
         details,
         season_posters,
         episodes,
         certification,
+        anime_poster,
     })
 }
 
@@ -264,34 +398,55 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
         meta["type"] = json!(media_type);
     }
 
+    let mut chosen_poster: Option<String> = None;
     if let Some(d) = details {
-        let title = d["title"].as_str().or(d["name"].as_str()).or(d["original_title"].as_str()).or(d["original_name"].as_str());
-        set_if_missing(&mut meta, "name", title.map(|s| json!(s)));
-
-        let poster = img(d.get("poster_path"), "w500");
-        set_if_missing(&mut meta, "poster", poster.clone());
-
-        let backdrop = img(d.get("backdrop_path"), "w1280");
-        set_if_missing(&mut meta, "background", backdrop.clone());
-        set_if_missing(&mut meta, "landscapePoster", img(d.get("backdrop_path"), "w780").or(backdrop));
-
-        // Logo from TMDB images (prefer Spanish/English).
-        let logos = d.pointer("/images/logos").and_then(|l| l.as_array());
-        if let Some(arr) = logos {
-            let pick_logo = ["es", "en", ""]
-                .iter()
-                .find_map(|lang| {
-                    arr.iter().find(|l| {
-                        let l_lang = l["iso_639_1"].as_str().unwrap_or("");
-                        l_lang == *lang || (lang.is_empty() && l_lang.is_empty())
-                    })
-                })
-                .or_else(|| arr.first())
-                .and_then(|l| img(l.get("file_path"), "w500"));
-            set_if_missing(&mut meta, "logo", pick_logo);
+        // Spanish LATAM metadata: TMDB is queried with language=es-MX, so its title/overview are
+        // preferred over Cinemeta's English ones when present.
+        if let Some(title) = d["title"]
+            .as_str()
+            .or(d["name"].as_str())
+            .or(d["original_title"].as_str())
+            .or(d["original_name"].as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta["name"] = json!(title);
+        }
+        if let Some(ov) = d["overview"].as_str().filter(|s| !s.trim().is_empty()) {
+            meta["description"] = json!(ov);
         }
 
-        set_if_missing(&mut meta, "description", d["overview"].as_str().map(|s| json!(s)));
+        // Poster: anime cover (Jikan/MAL) > TMDB best poster (Spanish > textless > English, vote)
+        // > TMDB default poster > Cinemeta poster.
+        let tmdb_images_poster = pick_image(d.pointer("/images/posters"))
+            .and_then(|f| img(Some(&json!(f)), "w780"));
+        let poster = tmdb
+            .and_then(|t| t.anime_poster.clone())
+            .or(tmdb_images_poster.clone())
+            .or_else(|| img(d.get("poster_path"), "w780"));
+        chosen_poster = poster.clone();
+        if let Some(p) = poster {
+            meta["poster"] = json!(p);
+        }
+
+        // Backdrops: best TMDB backdrop (textless/high vote preferred) > default backdrop.
+        let best_backdrop = pick_image(d.pointer("/images/backdrops"))
+            .and_then(|f| img(Some(&json!(f)), "w1280"));
+        let backdrop = best_backdrop.or_else(|| img(d.get("backdrop_path"), "w1280"));
+        if let Some(b) = backdrop.clone() {
+            meta["background"] = json!(b);
+        }
+        let landscape = pick_image(d.pointer("/images/backdrops"))
+            .and_then(|f| img(Some(&json!(f)), "w780"))
+            .or_else(|| img(d.get("backdrop_path"), "w780"))
+            .or(backdrop);
+        if let Some(l) = landscape {
+            meta["landscapePoster"] = json!(l);
+        }
+
+        // Logo: best scored TMDB logo (Spanish first).
+        if let Some(logo) = pick_image(d.pointer("/images/logos")).and_then(|f| img(Some(&json!(f)), "w500")) {
+            meta["logo"] = json!(logo);
+        }
         set_if_missing(
             &mut meta,
             "released",
@@ -464,6 +619,9 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
         }
         let season_posters = tmdb.map(|t| &t.season_posters);
         let episodes = tmdb.map(|t| &t.episodes);
+        let fallback_season_poster: Option<String> = chosen_poster.clone().or_else(|| {
+            meta.get("poster").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|p| p.to_string())
+        });
         for v in videos.iter_mut() {
             let season = v["season"].as_u64().map(|x| x as u32);
             let episode = v["episode"]
@@ -486,28 +644,30 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
                         .unwrap_or_else(|| format!("Episode {e}"));
                     v["title"] = json!(t);
                 }
-                if let Some(sp) = season_posters.and_then(|m| m.get(&s)) {
+                let sp = season_posters
+                    .and_then(|m| m.get(&s))
+                    .cloned()
+                    .or_else(|| fallback_season_poster.clone());
+                if let Some(sp) = sp {
                     if v.get("seasonPoster").map(empty).unwrap_or(true) {
                         v["seasonPoster"] = json!(sp);
                     }
                 }
                 if let Some(ep) = episodes.and_then(|m| m.get(&(s, e))) {
-                    if v.get("thumbnail").map(empty).unwrap_or(true) {
-                        if let Some(st) = img(ep.get("still_path"), "w500") {
-                            v["thumbnail"] = json!(st);
+                    // Prefer TMDB stills (w780) when available; Cinemeta metahub thumbnail otherwise.
+                    if let Some(st) = img(ep.get("still_path"), "w780") {
+                        v["thumbnail"] = json!(st);
+                    }
+                    // Spanish LATAM episode title/overview when TMDB has them.
+                    if let Some(nm) = ep["name"].as_str().filter(|s| !s.trim().is_empty()) {
+                        v["title"] = json!(nm);
+                        if !v.get("name").map(|x| x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)).unwrap_or(false) {
+                            v["name"] = json!(nm);
                         }
                     }
-                    if v.get("overview").map(empty).unwrap_or(true)
-                        || v.get("description").map(empty).unwrap_or(true)
-                    {
-                        if let Some(ov) = ep["overview"].as_str().filter(|s| !s.trim().is_empty()) {
-                            if v.get("overview").map(empty).unwrap_or(true) {
-                                v["overview"] = json!(ov);
-                            }
-                            if v.get("description").map(empty).unwrap_or(true) {
-                                v["description"] = json!(ov);
-                            }
-                        }
+                    if let Some(ov) = ep["overview"].as_str().filter(|s| !s.trim().is_empty()) {
+                        v["overview"] = json!(ov);
+                        v["description"] = json!(ov);
                     }
                     if v.get("released").map(empty).unwrap_or(true) {
                         if let Some(rel) = iso_ts(ep["air_date"].as_str()) {
@@ -613,23 +773,41 @@ mod tests {
             season_posters: posters,
             episodes,
             certification: Some("TV-14".into()),
+            anime_poster: None,
         };
         let meta = merge_meta(base, "series", "tt1", Some(&tmdb));
         let v = meta["videos"].as_array().unwrap();
         assert_eq!(v.len(), 2);
-        assert_eq!(v[0]["title"], "Pilot");
-        assert_eq!(v[0]["thumbnail"], "https://image.tmdb.org/t/p/w500/s1.jpg");
+        assert_eq!(v[0]["title"], "Piloto");
+        assert_eq!(v[0]["thumbnail"], "https://image.tmdb.org/t/p/w780/s1.jpg");
         assert_eq!(v[0]["episode"], 1);
         assert_eq!(v[0]["rating"], 7.5);
         assert_eq!(v[0]["seasonPoster"], "https://image.tmdb.org/t/p/w342/p1.jpg");
+        assert_eq!(v[1]["seasonPoster"], "https://image.tmdb.org/t/p/w342/p1.jpg");
         assert_eq!(v[1]["episode"], 2);
-        assert_eq!(v[1]["title"], "Second");
-        assert_eq!(v[1]["thumbnail"], "https://image.tmdb.org/t/p/w500/s2.jpg");
-        assert_eq!(meta["poster"], "https://image.tmdb.org/t/p/w500/p.jpg");
+        assert_eq!(v[1]["title"], "Dos");
+        assert_eq!(v[1]["thumbnail"], "https://image.tmdb.org/t/p/w780/s2.jpg");
+        assert_eq!(meta["poster"], "https://image.tmdb.org/t/p/w780/p.jpg");
         assert_eq!(meta["releaseInfo"], "2020–2021");
         assert_eq!(meta["app_extras"]["certification"], "TV-14");
         assert_eq!(meta["app_extras"]["cast"][0]["character"], "X");
         assert_eq!(meta["behaviorHints"]["defaultVideoId"], "tt1:1:1");
+    }
+
+    #[test]
+    fn picks_spanish_poster_first_then_votes() {
+        let imgs = json!([
+            {"file_path": "/en.jpg", "iso_639_1": "en", "vote_average": 9.0, "width": 2000, "aspect_ratio": 0.67},
+            {"file_path": "/es.jpg", "iso_639_1": "es", "vote_average": 5.0, "width": 1000, "aspect_ratio": 0.67},
+            {"file_path": "/none.jpg", "iso_639_1": null, "vote_average": 6.0, "width": 800, "aspect_ratio": 0.67}
+        ]);
+        assert_eq!(pick_image(Some(&imgs)).as_deref(), Some("/es.jpg"));
+        let imgs2 = json!([
+            {"file_path": "/a.jpg", "iso_639_1": null, "vote_average": 5.0, "width": 800},
+            {"file_path": "/b.jpg", "iso_639_1": null, "vote_average": 8.0, "width": 800}
+        ]);
+        assert_eq!(pick_image(Some(&imgs2)).as_deref(), Some("/b.jpg"));
+        assert_eq!(pick_image(None), None);
     }
 
     #[test]
@@ -640,11 +818,14 @@ mod tests {
             season_posters: HashMap::new(),
             episodes: HashMap::new(),
             certification: None,
+            anime_poster: None,
         };
         let meta = merge_meta(base, "movie", "tt2", Some(&tmdb));
-        assert_eq!(meta["name"], "Mi Nombre");
-        assert_eq!(meta["poster"], "https://mine/p.jpg");
-        assert_eq!(meta["description"], "Mía");
+        // v0.9.4: TMDB (es-MX) wins for name/description AND for the poster (best artwork replaces
+        // the old provider); Cinemeta poster only survives when TMDB has no images at all.
+        assert_eq!(meta["name"], "Other");
+        assert_eq!(meta["poster"], "https://image.tmdb.org/t/p/w780/p.jpg");
+        assert_eq!(meta["description"], "Otra");
         assert_eq!(meta["releaseInfo"], "1999");
         assert_eq!(meta["runtime"], "136 min");
     }
