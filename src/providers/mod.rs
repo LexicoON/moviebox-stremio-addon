@@ -303,8 +303,8 @@ impl ProviderHub {
     }
 
     /// Smart-provider filter: metadata-only swarm probe for the top torrent candidates plus a
-    /// shared verdict cache (`tpf:<infohash>` in the kv store: "1" alive 30 min, "0" dead 10 min).
-    /// Dead swarms are removed from the list before it is ever shown to the client.
+    /// tracker scrape for the rest, with a shared verdict cache (`tpf:<infohash>` in the kv store:
+    /// "1" alive 30 min, "0" dead 10 min). Dead swarms are removed before the list is shown.
     async fn preflight_torrent_streams(self: &Arc<Self>, streams: Vec<ResolvedStream>) -> Vec<ResolvedStream> {
         if !self.config.torrent_preflight {
             return streams;
@@ -317,47 +317,77 @@ impl ProviderHub {
         }
         const MAX_PROBES: usize = 6;
         const BUDGET: Duration = Duration::from_millis(8000);
+        const SCRAPE_BUDGET: Duration = Duration::from_millis(1600);
         const PROBE_TIMEOUT: Duration = Duration::from_millis(7500);
         let keys: Vec<Option<String>> = streams.iter().map(Self::torrent_stream_key).collect();
         let mut keep: Vec<bool> = vec![true; streams.len()];
         let mut to_probe: Vec<usize> = Vec::new();
+        let mut to_scrape: Vec<usize> = Vec::new();
         for (i, key) in keys.iter().enumerate() {
             let Some(h) = key else { continue };
-            let kv = format!("tpf:{h}");
-            match self.cache.get_kv(&kv).as_deref() {
+            match self.cache.get_kv(&format!("tpf:{h}")).as_deref() {
                 Some("0") => keep[i] = false,
                 Some("1") => {}
                 _ => {
                     if to_probe.len() < MAX_PROBES {
                         to_probe.push(i);
+                    } else {
+                        to_scrape.push(i);
                     }
                 }
             }
         }
-        if to_probe.is_empty() {
+        if to_probe.is_empty() && to_scrape.is_empty() {
             return streams.into_iter().zip(keep).filter_map(|(s, k)| k.then_some(s)).collect();
         }
-        let mut set: JoinSet<(usize, bool)> = JoinSet::new();
+        let t0 = Instant::now();
+        let mut set: JoinSet<(usize, Option<bool>)> = JoinSet::new();
         for &i in &to_probe {
             let mgr = Arc::clone(manager);
             let url = streams[i].url.clone();
-            set.spawn(async move { (i, mgr.preflight_magnet(&url, PROBE_TIMEOUT).await) });
+            set.spawn(async move { (i, Some(mgr.preflight_magnet(&url, PROBE_TIMEOUT).await)) });
+        }
+        for &i in &to_scrape {
+            let client = self.api_client.clone();
+            let url = streams[i].url.clone();
+            set.spawn(async move {
+                let Some(m) = crate::torrent::MagnetLink::parse(&url) else { return (i, None) };
+                let Some(h) = m.info_hash_v1.clone().or(m.info_hash_v2.clone()) else { return (i, None) };
+                let mut trackers = m.trackers.clone();
+                for t in crate::providers::torrentio::TRACKERS {
+                    if !trackers.iter().any(|x| x == t) {
+                        trackers.push((*t).to_string());
+                    }
+                }
+                match crate::tracker_scrape::scrape_trackers(&client, &h, &trackers, SCRAPE_BUDGET).await {
+                    Some((seeders, _)) => (i, Some(seeders > 0)),
+                    None => (i, None),
+                }
+            });
         }
         let deadline = tokio::time::sleep(BUDGET);
         tokio::pin!(deadline);
-        let t0 = Instant::now();
-        let mut dead = 0usize;
+        let mut dropped = 0usize;
         loop {
             tokio::select! {
                 res = set.join_next() => {
                     match res {
-                        Some(Ok((i, ok))) => {
-                            if let Some(h) = keys[i].as_deref() {
-                                self.cache.put_kv(&format!("tpf:{h}"), if ok { "1" } else { "0" }, if ok { 1800 } else { 600 });
-                            }
-                            if !ok {
-                                keep[i] = false;
-                                dead += 1;
+                        Some(Ok((i, verdict))) => {
+                            match verdict {
+                                Some(true) => {
+                                    if let Some(h) = keys[i].as_deref() {
+                                        let ttl = if to_probe.contains(&i) { 1800 } else { 900 };
+                                        self.cache.put_kv(&format!("tpf:{h}"), "1", ttl);
+                                    }
+                                }
+                                Some(false) => {
+                                    if let Some(h) = keys[i].as_deref() {
+                                        self.cache.put_kv(&format!("tpf:{h}"), "0", 600);
+                                    }
+                                    keep[i] = false;
+                                    dropped += 1;
+                                }
+                                None => {}
                             }
                         }
                         _ => break,
@@ -367,8 +397,8 @@ impl ProviderHub {
             }
         }
         set.abort_all();
-        if dead > 0 {
-            info!("preflight: descartados {} torrents muertos de {} ({}ms)", dead, to_probe.len(), t0.elapsed().as_millis());
+        if dropped > 0 {
+            info!("preflight: descartados {} torrents muertos ({}ms)", dropped, t0.elapsed().as_millis());
         }
         streams.into_iter().zip(keep).filter_map(|(s, k)| k.then_some(s)).collect()
     }
@@ -953,6 +983,9 @@ impl ProviderHub {
     }
 
     pub fn trigger_next_episode_prewarm(self: &Arc<Self>, next: StremioContentId) {
+        if !self.config.enable_precache_next_episode {
+            return;
+        }
         let key = next.cache_key();
         if self.cache.get_streams(&key).is_some() || !self.prewarm_inflight.insert(key.clone()) {
             return;

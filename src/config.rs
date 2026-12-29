@@ -823,8 +823,8 @@ impl AppConfig {
             torrent_readahead_mb: 64,
             enable_torrentio: false,
             torrent_proxy: None,
-            torrent_preflight: false,
-            enable_precache_next_episode: false,
+            torrent_preflight: true,
+            enable_precache_next_episode: true,
         }
     }
 }

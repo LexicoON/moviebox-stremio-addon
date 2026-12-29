@@ -260,8 +260,10 @@ async fn get_health(
     let consumet_hosts = map_hosts(state.hub.consumet.host_metrics());
     let providers = state.hub.metrics.snapshot_providers();
     let proxy_hosts = state.proxy.metrics.snapshot_proxy_hosts();
+    let phone = crate::phone::snapshot().await;
     Ok(Json(serde_json::json!({
         "status": "ok",
+        "phone": phone,
         "directLinkMode": state.config.direct_link_mode,
         "remoteConfig": state.hub.remote_config.snapshot(),
         "activeSessions": state.proxy.active_session_count(),
