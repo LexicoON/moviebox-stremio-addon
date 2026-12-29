@@ -3,6 +3,7 @@ pub mod config;
 pub mod host_pool;
 pub mod liveness;
 pub mod phone;
+pub mod meta;
 pub mod metrics;
 pub mod providers;
 pub mod proxy;

@@ -185,33 +185,31 @@ async fn get_meta(
     if !id.starts_with("tt") || (media_type != "movie" && media_type != "series") {
         return Err(StatusCode::NOT_FOUND);
     }
-    let key = format!("meta:{media_type}:{id}");
+    // v2 key: enriched Cinemeta+TMDB payload.
+    let key = format!("meta2:{media_type}:{id}");
     if let Some(raw) = state.cache.get_kv(&key) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             return Ok(Json(v).into_response());
         }
     }
-    let url = format!("https://v3-cinemeta.strem.io/meta/{media_type}/{id}.json");
-    if let Ok(r) = state
-        .hub
-        .api_client
-        .get(&url)
-        .header("User-Agent", crate::providers::latam::http::BROWSER_UA)
-        .send()
-        .await
+    match crate::meta::fetch_enriched_meta(
+        &state.hub.api_client,
+        state.config.tmdb_api_key.as_deref(),
+        state.config.tmdb_access_token.as_deref(),
+        &media_type,
+        &id,
+    )
+    .await
     {
-        if r.status().is_success() {
-            if let Ok(text) = r.text().await {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if v.get("meta").is_some() {
-                        state.cache.put_kv(&key, &text, 6 * 3600);
-                        return Ok(Json(v).into_response());
-                    }
-                }
+        Some(meta) => {
+            let resp = serde_json::json!({ "meta": meta });
+            if let Ok(text) = serde_json::to_string(&resp) {
+                state.cache.put_kv(&key, &text, 6 * 3600);
             }
+            Ok(Json(resp).into_response())
         }
+        None => Ok((StatusCode::NOT_FOUND, Json(serde_json::json!({ "meta": null }))).into_response()),
     }
-    Ok((StatusCode::NOT_FOUND, Json(serde_json::json!({ "meta": null }))).into_response())
 }
 
 async fn get_streams(
