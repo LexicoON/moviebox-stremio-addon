@@ -1045,11 +1045,42 @@ pub fn title_similarity_score(query: &str, candidate: &str) -> i32 {
     if q_norm == c_norm {
         return 100;
     }
-    if c_norm.contains(&q_norm) || q_norm.contains(&c_norm) {
-        return 75;
+    // Generic connector words and standalone years don't change the identity of a title.
+    fn is_filler(w: &str) -> bool {
+        matches!(
+            w,
+            "the" | "a" | "an" | "of" | "and" | "or" | "in" | "on" | "to" | "at" | "for" | "de" | "del" | "la" | "el" | "los" | "las" | "y" | "al" | "part" | "vol"
+        ) || (w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()) && matches!(w.parse::<u32>(), Ok(1900..=2099)))
     }
     let q_words: HashSet<&str> = q_norm.split_whitespace().collect();
     let c_words: HashSet<&str> = c_norm.split_whitespace().collect();
+    // Candidate is the query plus extra words (e.g. "Belle" -> "Belle 2023"): fine unless the
+    // extra words are distinctive (a different subtitle or season name).
+    if c_norm.contains(&q_norm) {
+        let extra = c_words
+            .iter()
+            .filter(|w| !q_words.contains(*w) && !is_filler(w))
+            .count();
+        return if extra == 0 { 75 } else { 55 };
+    }
+    // Candidate is SHORTER than the query (e.g. "The Rookie" for "The Rookie: Feds"): if it is
+    // missing distinctive query words it is a different title, not a partial match.
+    if q_norm.contains(&c_norm) {
+        let missing = q_words
+            .iter()
+            .filter(|w| !c_words.contains(*w) && !is_filler(w))
+            .count();
+        return if missing == 0 { 75 } else { 30 };
+    }
+    let missing_q = q_words
+        .iter()
+        .filter(|w| !c_words.contains(*w) && !is_filler(w))
+        .count();
+    if missing_q > 0 {
+        // Word-overlap matches that drop part of the queried title are rejected (sequel/spin-off
+        // confusion); allow them only for translations that keep every distinctive word.
+        return 30;
+    }
     let overlap = q_words.intersection(&c_words).count() as i32;
     let total = q_words.len().max(c_words.len()).max(1) as i32;
     (overlap * 70) / total

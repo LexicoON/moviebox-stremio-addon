@@ -436,6 +436,22 @@ fn language_token(label: &str) -> Option<String> {
 /// Builds an AIOStreams-friendly release-style filename hint so aggregators can
 /// parse title / year / SxxExx / resolution / codec / language from streams
 /// whose native name+description are not release-shaped (e.g. MovieBox).
+/// Clean a provider release name so Nuvio/OpenSubtitles/USS can match subtitles to it.
+fn sanitize_behavior_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches(|c| c == '/' || c == '\\');
+    let base = trimmed.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(trimmed).trim();
+    let mut out: String = base.chars().take(180).collect();
+    if !out.is_empty() {
+        // keep it as a filename: no path traversal
+        out = out.replace("..", ".");
+    }
+    out
+}
+
 fn build_parse_hint_filename(
     title: &str,
     year: Option<u16>,
@@ -644,7 +660,12 @@ fn format_stremio_stream_inner(
         url: proxy_play_url,
         behavior_hints: Some(StremioBehaviorHints {
             binge_group: Some(binge_group),
-            filename: synthetic_filename.or_else(|| stream.filename.clone()),
+            filename: stream
+                .filename
+                .as_deref()
+                .map(sanitize_behavior_filename)
+                .filter(|s| !s.is_empty())
+                .or(synthetic_filename),
             video_size: stream.file_size,
             not_web_ready: if is_web_ready { None } else { Some(true) },
         }),

@@ -293,7 +293,12 @@ async fn resolve_subtitles_inner(
     merged.extend(uss_subs);
     if let Ok(subs) = hub_res {
         for sub in subs {
-            merged.push(serde_json::json!({ "id": sub.id, "url": sub.url, "lang": sub.lang }));
+            merged.push(serde_json::json!({
+                "id": sub.id,
+                "url": sub.url,
+                "lang": sub.lang,
+                "label": format!("{} · addon (sin verificar)", subtitle_lang_label(&sub.lang)),
+            }));
         }
     }
     Ok((
@@ -307,6 +312,17 @@ async fn resolve_subtitles_inner(
 // ---------------------------------------------------------------------------
 // USS (Ultimate Smart Subs) integration: subtitles proxy + player event forward
 // ---------------------------------------------------------------------------
+
+fn subtitle_lang_label(code: &str) -> &'static str {
+    let c = code.to_ascii_lowercase();
+    match c.as_str() {
+        "spa" | "es" | "esp" => "Español",
+        "eng" | "en" => "English",
+        "por" | "pt" => "Português",
+        "fra" | "fr" => "Français",
+        _ => "Subtítulo",
+    }
+}
 
 fn uss_api_base(state: &AppState) -> Option<String> {
     let raw = state.config.uss_url.as_deref()?.trim();

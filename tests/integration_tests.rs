@@ -2861,6 +2861,7 @@ async fn torrent_play_target_routes_to_torrent_engine_and_503_when_disabled() {
         formatted.description
     );
     let fname = formatted.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
-    assert!(fname.contains("1080p") && fname.ends_with("-HT.mkv"), "filename hint: {fname}");
+    // v0.9.1: behaviorHints.filename carries the REAL release name (better subtitle matching/USS).
+    assert_eq!(fname, "Movie.1080p.mkv", "filename hint should be the real release name: {fname}");
     let _ = std::fs::remove_file(&db_path);
 }
