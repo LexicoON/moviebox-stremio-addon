@@ -104,6 +104,7 @@ async fn main() -> Result<()> {
         config.allow_insecure_test_upstream,
     );
     let torrents = Arc::new(moviebox_stremio_addon::torrent::TorrentManager::new(&config));
+    hub.set_torrents(Arc::clone(&torrents));
     if torrents.enabled() {
         torrents.spawn_cleanup_task();
         info!(

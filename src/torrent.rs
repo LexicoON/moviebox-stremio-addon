@@ -378,6 +378,65 @@ impl TorrentManager {
         self.enabled
     }
 
+    /// Fast swarm reachability probe used by the "smart provider" filter: adds the magnet with
+    /// **zero files selected** (metadata only, nothing is downloaded), waits for metadata up to
+    /// `timeout` and removes the torrent again. `true` means real peers answered.
+    pub async fn preflight_magnet(&self, raw_magnet: &str, timeout: Duration) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(magnet) = MagnetLink::parse(raw_magnet) else {
+            return false;
+        };
+        let Some(key) = magnet.dedupe_key() else {
+            return false;
+        };
+        let Some(url) = engine_magnet_url(raw_magnet) else {
+            return false;
+        };
+        let session = match self.ensure_session().await {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let opts = AddTorrentOptions {
+            only_files: Some(Vec::new()),
+            output_folder: Some(self.data_dir.join("preflight").to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let resp = match tokio::time::timeout(
+            timeout,
+            session.add_torrent(AddTorrent::from_url(url), Some(opts)),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                debug!("preflight add failed for {key}: {e}");
+                return false;
+            }
+            Err(_) => {
+                debug!("preflight timeout ({:?}) waiting metadata for {key}", timeout);
+                return false;
+            }
+        };
+        match resp {
+            librqbit::AddTorrentResponse::AlreadyManaged(_, _) => true,
+            librqbit::AddTorrentResponse::ListOnly(_) => true,
+            librqbit::AddTorrentResponse::Added(_, handle) => {
+                let id = handle.id();
+                // Metadata is already resolved when add_torrent returns; wait briefly for init,
+                // then drop the torrent so nothing is kept.
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    handle.wait_until_initialized(),
+                )
+                .await;
+                let _ = session.delete(TorrentIdOrHash::Id(id), true).await;
+                true
+            }
+        }
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -405,9 +464,9 @@ impl TorrentManager {
                 opts.fastresume = false;
                 opts.ipv4_only = true;
                 opts.listen = Some(ListenerOptions {
-                    mode: ListenerMode::TcpOnly,
+                    mode: ListenerMode::TcpAndUtp,
                     listen_addr: std::net::SocketAddr::from(([0u8, 0, 0, 0], 0)),
-                    enable_upnp_port_forwarding: false,
+                    enable_upnp_port_forwarding: true,
                     ..Default::default()
                 });
                 if let Some(proxy) = &self.proxy {
@@ -421,7 +480,7 @@ impl TorrentManager {
                     opts.listen = None; // inbound peers are useless behind a proxy
                 }
                 opts.concurrent_init_limit = Some(4);
-                opts.peer_limit = Some(48);
+                opts.peer_limit = Some(64);
                 let session = Session::new_with_opts(self.data_dir.clone(), opts)
                     .await
                     .map_err(|e| anyhow::anyhow!("failed to start torrent session: {e}"))?;
@@ -1178,5 +1237,21 @@ mod tests {
         tr.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"hello world");
         assert_eq!(pos.load(Ordering::Relaxed), 11);
+    }
+
+    #[tokio::test]
+    async fn preflight_returns_false_when_disabled() {
+        let db = std::env::temp_dir().join(format!("mb_pf_{}.db", rand::random::<u64>()));
+        let mut cfg = AppConfig::for_test("secret", db.clone());
+        cfg.torrent_enabled = false;
+        let mgr = TorrentManager::new(&cfg);
+        let ok = mgr
+            .preflight_magnet(
+                "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=x",
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(!ok);
+        let _ = std::fs::remove_file(&db);
     }
 }

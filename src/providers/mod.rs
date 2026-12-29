@@ -91,6 +91,8 @@ pub struct ProviderHub {
     pub miruro: Arc<MiruroClient>,
     pub latam: Arc<LatamClient>,
     pub torrentio: Arc<TorrentioClient>,
+    /// Embedded torrent engine, attached by `main` after creation (used for preflight probes).
+    torrents: OnceLock<Arc<crate::torrent::TorrentManager>>,
     prewarm_inflight: DashSet<String>,
     swr_inflight: DashSet<String>,
     bundle_locks: DashMap<String, Arc<Mutex<()>>>,
@@ -255,6 +257,7 @@ impl ProviderHub {
             miruro,
             latam,
             torrentio,
+            torrents: OnceLock::new(),
             prewarm_inflight: DashSet::new(),
             swr_inflight: DashSet::new(),
             bundle_locks: DashMap::new(),
@@ -268,6 +271,106 @@ impl ProviderHub {
     ) -> Result<(Vec<StremioStream>, bool)> {
         let (streams, cache_hit, _) = self.resolve_streams_with_top_target(content, base_url).await?;
         Ok((streams, cache_hit))
+    }
+
+    /// Lets `main` hand the embedded torrent engine to the hub (used by the preflight filter).
+    pub fn set_torrents(&self, torrents: Arc<crate::torrent::TorrentManager>) {
+        let _ = self.torrents.set(torrents);
+    }
+
+    fn torrent_stream_key(stream: &ResolvedStream) -> Option<String> {
+        if !stream.is_torrent {
+            return None;
+        }
+        crate::torrent::MagnetLink::parse(&stream.url)
+            .and_then(|m| m.info_hash_v1.or(m.info_hash_v2))
+    }
+
+    /// Drops duplicate torrent streams (same info-hash advertised by two providers, e.g. HackTorrent
+    /// and Torrentio) keeping the first (best ranked) occurrence.
+    fn dedupe_torrent_streams(streams: Vec<ResolvedStream>) -> Vec<ResolvedStream> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::with_capacity(streams.len());
+        for s in streams {
+            if let Some(key) = Self::torrent_stream_key(&s) {
+                if !seen.insert(key) {
+                    continue;
+                }
+            }
+            out.push(s);
+        }
+        out
+    }
+
+    /// Smart-provider filter: metadata-only swarm probe for the top torrent candidates plus a
+    /// shared verdict cache (`tpf:<infohash>` in the kv store: "1" alive 30 min, "0" dead 10 min).
+    /// Dead swarms are removed from the list before it is ever shown to the client.
+    async fn preflight_torrent_streams(self: &Arc<Self>, streams: Vec<ResolvedStream>) -> Vec<ResolvedStream> {
+        if !self.config.torrent_preflight {
+            return streams;
+        }
+        let Some(manager) = self.torrents.get() else {
+            return streams;
+        };
+        if !manager.enabled() || !streams.iter().any(|s| s.is_torrent) {
+            return streams;
+        }
+        const MAX_PROBES: usize = 6;
+        const BUDGET: Duration = Duration::from_millis(8000);
+        const PROBE_TIMEOUT: Duration = Duration::from_millis(7500);
+        let keys: Vec<Option<String>> = streams.iter().map(Self::torrent_stream_key).collect();
+        let mut keep: Vec<bool> = vec![true; streams.len()];
+        let mut to_probe: Vec<usize> = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let Some(h) = key else { continue };
+            let kv = format!("tpf:{h}");
+            match self.cache.get_kv(&kv).as_deref() {
+                Some("0") => keep[i] = false,
+                Some("1") => {}
+                _ => {
+                    if to_probe.len() < MAX_PROBES {
+                        to_probe.push(i);
+                    }
+                }
+            }
+        }
+        if to_probe.is_empty() {
+            return streams.into_iter().zip(keep).filter_map(|(s, k)| k.then_some(s)).collect();
+        }
+        let mut set: JoinSet<(usize, bool)> = JoinSet::new();
+        for &i in &to_probe {
+            let mgr = Arc::clone(manager);
+            let url = streams[i].url.clone();
+            set.spawn(async move { (i, mgr.preflight_magnet(&url, PROBE_TIMEOUT).await) });
+        }
+        let deadline = tokio::time::sleep(BUDGET);
+        tokio::pin!(deadline);
+        let t0 = Instant::now();
+        let mut dead = 0usize;
+        loop {
+            tokio::select! {
+                res = set.join_next() => {
+                    match res {
+                        Some(Ok((i, ok))) => {
+                            if let Some(h) = keys[i].as_deref() {
+                                self.cache.put_kv(&format!("tpf:{h}"), if ok { "1" } else { "0" }, if ok { 1800 } else { 600 });
+                            }
+                            if !ok {
+                                keep[i] = false;
+                                dead += 1;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                _ = &mut deadline => break,
+            }
+        }
+        set.abort_all();
+        if dead > 0 {
+            info!("preflight: descartados {} torrents muertos de {} ({}ms)", dead, to_probe.len(), t0.elapsed().as_millis());
+        }
+        streams.into_iter().zip(keep).filter_map(|(s, k)| k.then_some(s)).collect()
     }
 
     pub async fn resolve_streams_with_top_target(
@@ -287,6 +390,12 @@ impl ProviderHub {
             ),
             self.config.hindi_only,
         );
+        let ranked = Self::dedupe_torrent_streams(ranked);
+        let ranked = if !self.config.direct_link_mode {
+            self.preflight_torrent_streams(ranked).await
+        } else {
+            ranked
+        };
         let ranked = if self.config.validate_streams_live && !self.config.direct_link_mode {
             crate::liveness::filter_live_streams(&self.api_client, Arc::clone(&self.cache), ranked).await
         } else {
