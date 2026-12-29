@@ -36,24 +36,29 @@ enum ImageKind {
     Logo,
 }
 
-/// Score a TMDB image for picking "the prettiest" artwork of each aspect ratio. The user prefers
-/// TEXT-FREE artwork (no title/language text burned in), so textless images win; rating and
-/// resolution break ties, and the aspect ratio must match the slot (2:3 poster, 16:9 backdrop).
-fn score_image(img: &Value, kind: ImageKind) -> i32 {
+/// Score a TMDB image for picking the best artwork of each slot. `with_title` selects carousel
+/// artwork (title/language text WANTED: es > en > textless); `false` selects detail/metadata art
+/// (prettiest textless artwork). Rating, resolution and aspect ratio break ties.
+fn score_image(img: &Value, kind: ImageKind, with_title: bool) -> i32 {
     let lang = img["iso_639_1"].as_str().unwrap_or("");
     let mut s: i32 = if kind == ImageKind::Logo {
-        // Logos ARE the title graphic: Spanish first, then English, then textless marks.
         match lang {
             "es" | "es-MX" | "es-ES" => 100,
             "en" => 80,
             "" => 60,
             _ => 20,
         }
+    } else if with_title {
+        match lang {
+            "es" | "es-MX" | "es-ES" => 100,
+            "en" => 80,
+            "" => 35,
+            _ => 55,
+        }
     } else {
-        // Posters/backdrops: textless artwork is what he wants; localized text only as fallback.
         match lang {
             "" => 100,
-            "es" | "es-MX" | "es-ES" => 65,
+            "es" | "es-MX" | "es-ES" => 60,
             "en" => 45,
             _ => 20,
         }
@@ -79,12 +84,26 @@ fn score_image(img: &Value, kind: ImageKind) -> i32 {
     s
 }
 
-/// Pick the best `file_path` out of a TMDB `images[]` array for the given slot.
-fn pick_image(images: Option<&Value>, kind: ImageKind) -> Option<String> {
+fn has_titled_lang(img: &Value) -> bool {
+    !img["iso_639_1"].as_str().unwrap_or("").is_empty()
+}
+
+/// Best image from a TMDB `images[]` array (titled or textless depending on `with_title`).
+fn pick_image(images: Option<&Value>, kind: ImageKind, with_title: bool) -> Option<String> {
     let arr = images?.as_array()?;
     arr.iter()
         .filter(|i| i["file_path"].as_str().map(|p| !p.is_empty()).unwrap_or(false))
-        .max_by_key(|i| score_image(i, kind))
+        .max_by_key(|i| score_image(i, kind, with_title))
+        .and_then(|i| i["file_path"].as_str().map(|p| p.to_string()))
+}
+
+/// Best image that actually HAS title text (non-empty language) for carousel artwork.
+fn pick_titled_image(images: Option<&Value>, kind: ImageKind) -> Option<String> {
+    let arr = images?.as_array()?;
+    arr.iter()
+        .filter(|i| has_titled_lang(i))
+        .filter(|i| i["file_path"].as_str().map(|p| !p.is_empty()).unwrap_or(false))
+        .max_by_key(|i| score_image(i, kind, true) + 15)
         .and_then(|i| i["file_path"].as_str().map(|p| p.to_string()))
 }
 
@@ -92,9 +111,9 @@ fn pick_image(images: Option<&Value>, kind: ImageKind) -> Option<String> {
 fn pick_textless_image(images: Option<&Value>, kind: ImageKind) -> Option<String> {
     let arr = images?.as_array()?;
     arr.iter()
-        .filter(|i| i["iso_639_1"].as_str().map(|l| l.is_empty()).unwrap_or(true))
+        .filter(|i| !has_titled_lang(i))
         .filter(|i| i["file_path"].as_str().map(|p| !p.is_empty()).unwrap_or(false))
-        .max_by_key(|i| score_image(i, kind))
+        .max_by_key(|i| score_image(i, kind, false))
         .and_then(|i| i["file_path"].as_str().map(|p| p.to_string()))
 }
 
@@ -266,6 +285,7 @@ async fn fetch_cinemeta(client: &reqwest::Client, media_type: &str, id: &str) ->
 }
 
 struct TmdbStuff {
+    tmdb_id: i64,
     details: Value,
     /// season_number -> poster url (TMDB season images preferred, else TMDB default poster)
     season_posters: HashMap<u32, String>,
@@ -274,6 +294,8 @@ struct TmdbStuff {
     certification: Option<String>,
     /// AniList/MAL (Jikan) cover for anime titles, usually the community-preferred artwork.
     anime_poster: Option<String>,
+    /// Dedicated `/images` endpoint (all languages: es, es-MX, en, null) for poster/backdrop/logo picking.
+    images: Value,
 }
 
 async fn fetch_tmdb(
@@ -302,6 +324,18 @@ async fn fetch_tmdb(
         )
     };
     let details = tmdb_get(client, api_key, token, &details_path, append).await?;
+
+    // TMDB's append_to_response=images only returns the requested language; fetch the full image
+    // pool (es, en and textless `null`) explicitly so textless artwork can be preferred.
+    let images = tmdb_get(
+        client,
+        api_key,
+        token,
+        &format!("{details_path}/images"),
+        "include_image_language=es,es-MX,en,null",
+    )
+    .await
+    .unwrap_or(Value::Null);
 
     let mut season_posters = HashMap::new();
     let mut seasons_to_fetch: Vec<u32> = Vec::new();
@@ -360,7 +394,10 @@ async fn fetch_tmdb(
             // language-neutral poster from the show details already stored above).
             if let Some(p) = images
                 .as_ref()
-                .and_then(|i| pick_image(i.get("posters"), ImageKind::Poster))
+                .and_then(|i| {
+                    pick_titled_image(i.get("posters"), ImageKind::Poster)
+                        .or_else(|| pick_image(i.get("posters"), ImageKind::Poster, true))
+                })
                 .and_then(|f| img(Some(&json!(f)), "w780"))
             {
                 season_posters.insert(sn, p);
@@ -416,15 +453,165 @@ async fn fetch_tmdb(
     };
 
     Some(TmdbStuff {
+        tmdb_id,
         details,
         season_posters,
         episodes,
         certification,
         anime_poster,
+        images,
     })
 }
 
-fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStuff>) -> Value {
+#[derive(Default)]
+struct MediuxData {
+    posters: Vec<Value>,
+    backdrops: Vec<Value>,
+    logos: Vec<Value>,
+    /// (tmdb season, episode) -> titlecard object (id, extension, width, height, language)
+    titlecards: HashMap<(u32, u32), Value>,
+    /// season number -> candidate season poster objects
+    season_posters: HashMap<u32, Vec<Value>>,
+}
+
+fn mediux_url(item: &Value, jpg_copy: bool) -> Option<String> {
+    let id = item.get("id")?.as_str()?;
+    let ext = item.get("extension")?.as_str().unwrap_or("jpg");
+    if jpg_copy && !ext.eq_ignore_ascii_case("svg") {
+        Some(format!("https://img.mediux.io/assets/jpg/{id}.jpg"))
+    } else {
+        Some(format!("https://img.mediux.io/assets/original/{id}.{ext}"))
+    }
+}
+
+fn score_mediux(item: &Value, with_title: bool) -> i64 {
+    let lang = item["language"].as_str().unwrap_or("");
+    let mut s: i64 = if with_title {
+        match lang {
+            "es" => 100,
+            "en" => 90,
+            "xx" | "" => 35,
+            _ => 60,
+        }
+    } else {
+        match lang {
+            "xx" | "" => 100,
+            "es" => 80,
+            "en" => 60,
+            _ => 30,
+        }
+    };
+    s += (item["width"].as_u64().unwrap_or(0) / 100) as i64;
+    s
+}
+
+fn pick_mediux(items: &[Value], jpg_copy: bool, with_title: bool) -> Option<String> {
+    items
+        .iter()
+        .filter(|i| i.get("id").and_then(|v| v.as_str()).is_some())
+        .max_by_key(|i| score_mediux(i, with_title))
+        .and_then(|i| mediux_url(i, jpg_copy))
+}
+
+/// MediUX artwork that carries title text (language `es`/`en`/other, not textless `xx`).
+fn pick_mediux_titled(items: &[Value], jpg_copy: bool) -> Option<String> {
+    let titled: Vec<Value> = items
+        .iter()
+        .filter(|i| {
+            let lang = i["language"].as_str().unwrap_or("");
+            !lang.is_empty() && lang != "xx"
+        })
+        .cloned()
+        .collect();
+    pick_mediux(&titled, jpg_copy, true)
+}
+
+async fn http_json(client: &reqwest::Client, url: &str, timeout_secs: u64) -> Option<Value> {
+    let resp = client
+        .get(url)
+        .header("User-Agent", crate::providers::latam::http::BROWSER_UA)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    serde_json::from_str::<Value>(&resp.text().await.ok()?).ok()
+}
+
+/// MediUX (anonymous public API, community-curated artwork). `tmdb_id` is the same numeric id
+/// MediUX uses for shows/movies. Fetches show/movie assets and, for shows, the most downloaded
+/// show-set to grab episode titlecards.
+async fn fetch_mediux(client: &reqwest::Client, tmdb_id: i64, media_type: &str) -> Option<MediuxData> {
+    let root = "https://api.mediux.io";
+    let kind = if media_type == "series" { "shows" } else { "movies" };
+    let assets = http_json(client, &format!("{root}/{kind}/{tmdb_id}/assets"), 8).await?;
+    let mut md = MediuxData::default();
+    if let Some(arr) = assets.pointer("/data/posters").and_then(|v| v.as_array()) {
+        md.posters = arr.clone();
+    }
+    if let Some(arr) = assets.pointer("/data/backdrops").and_then(|v| v.as_array()) {
+        md.backdrops = arr.clone();
+    }
+    if let Some(arr) = assets.pointer("/data/logos").and_then(|v| v.as_array()) {
+        md.logos = arr.clone();
+    }
+    if media_type == "series" {
+        if let Some(sets) = http_json(client, &format!("{root}/shows/{tmdb_id}/sets"), 8)
+            .await
+            .and_then(|v| v.get("data").and_then(|d| d.as_array().cloned()))
+        {
+            // Up to 3 most downloaded sets, fetched concurrently: one may hold the titlecards and
+            // another the season posters (e.g. Apothecary Diaries).
+            let chosen: Vec<i64> = sets
+                .iter()
+                .filter(|s| s["downloadCount"].as_u64().unwrap_or(0) > 0)
+                .filter_map(|s| s["id"].as_i64())
+                .take(3)
+                .collect();
+            let fetched = stream::iter(chosen.into_iter().map(|set_id| {
+                let url = format!("{root}/show-set/{set_id}");
+                async move { http_json(client, &url, 12).await }
+            }))
+            .buffer_unordered(3)
+            .collect::<Vec<_>>()
+            .await;
+            // Titlecards from the most complete set win; season posters collected from all.
+            let mut best_tc_count = 0usize;
+            let mut best_titlecards: HashMap<(u32, u32), Value> = HashMap::new();
+            for set in fetched.into_iter().flatten() {
+                let Some(seasons) = set.pointer("/data/show/seasons").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                let mut this_tc: HashMap<(u32, u32), Value> = HashMap::new();
+                for season in seasons {
+                    let Some(sn) = season["seasonNumber"].as_u64().filter(|n| *n <= 200) else { continue };
+                    if let Some(poster) = season.get("poster").filter(|p| p.is_object()) {
+                        md.season_posters.entry(sn as u32).or_default().push(poster.clone());
+                    }
+                    if let Some(eps) = season["episodes"].as_array() {
+                        for ep in eps {
+                            let Some(en) = ep["episodeNumber"].as_u64() else { continue };
+                            if let Some(tc) = ep.get("titlecard").filter(|t| t.is_object()) {
+                                this_tc.insert((sn as u32, en as u32), tc.clone());
+                            }
+                        }
+                    }
+                }
+                if this_tc.len() >= best_tc_count {
+                    best_tc_count = this_tc.len();
+                    best_titlecards = this_tc;
+                }
+            }
+            md.titlecards = best_titlecards;
+        }
+    }
+    Some(md)
+}
+
+fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStuff>, mediux: Option<&MediuxData>) -> Value {
     let details = tmdb.map(|t| &t.details);
 
     // Base identity
@@ -452,14 +639,28 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
             meta["description"] = json!(ov);
         }
 
-        // Poster: prettiest TEXT-FREE TMDB poster first; else anime MAL cover; else best any-language
-        // TMDB poster; else TMDB default poster; else keep Cinemeta/Metahub poster.
-        let tmdb_textless_poster = pick_textless_image(d.pointer("/images/posters"), ImageKind::Poster)
+        // Artwork pool: dedicated TMDB `/images` call (es, en, null) or Cinemeta fallback.
+        let img_pool = tmdb
+            .map(|t| t.images.clone())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| d.get("images").cloned().unwrap_or(Value::Null));
+
+        // Poster = CAROUSEL/COVER art: must carry TITLE text (user preference).
+        // MediUX titled (es>en) > TMDB titled (es>en) > Jikan/MAL anime cover (has title) >
+        // MediUX any > TMDB textless > TMDB best > TMDB default > Cinemeta.
+        let mx_titled_poster = mediux.and_then(|m| pick_mediux_titled(&m.posters, true));
+        let mx_any_poster = mediux.and_then(|m| pick_mediux(&m.posters, true, true));
+        let tmdb_titled_poster = pick_titled_image(img_pool.get("posters"), ImageKind::Poster)
             .and_then(|f| img(Some(&json!(f)), "w780"));
-        let tmdb_any_poster = pick_image(d.pointer("/images/posters"), ImageKind::Poster)
+        let tmdb_textless_poster = pick_textless_image(img_pool.get("posters"), ImageKind::Poster)
             .and_then(|f| img(Some(&json!(f)), "w780"));
-        let poster = tmdb_textless_poster
+        let tmdb_any_poster = pick_image(img_pool.get("posters"), ImageKind::Poster, true)
+            .and_then(|f| img(Some(&json!(f)), "w780"));
+        let poster = mx_titled_poster
+            .or(tmdb_titled_poster)
             .or_else(|| tmdb.and_then(|t| t.anime_poster.clone()))
+            .or(mx_any_poster)
+            .or(tmdb_textless_poster)
             .or(tmdb_any_poster)
             .or_else(|| img(d.get("poster_path"), "w780"));
         chosen_poster = poster.clone();
@@ -467,29 +668,58 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
             meta["poster"] = json!(p);
         }
 
-        // Backdrops: best text-free 16:9 artwork (vote + resolution), else default backdrop.
-        let backdrop_path = pick_textless_image(d.pointer("/images/backdrops"), ImageKind::Backdrop)
-            .or_else(|| pick_image(d.pointer("/images/backdrops"), ImageKind::Backdrop));
-        let backdrop = backdrop_path
+        // Detail hero (`background`) = TEXT-FREE prettiest art: movies MediUX first, series TMDB
+        // textless first (user-tuned), with fallbacks between them.
+        let tmdb_backdrop_path = pick_textless_image(img_pool.get("backdrops"), ImageKind::Backdrop)
+            .or_else(|| pick_image(img_pool.get("backdrops"), ImageKind::Backdrop, false));
+        let tmdb_backdrop = tmdb_backdrop_path
             .as_ref()
             .and_then(|f| img(Some(&json!(f)), "w1280"))
             .or_else(|| img(d.get("backdrop_path"), "w1280"));
+        let mx_backdrop = mediux.and_then(|m| pick_mediux(&m.backdrops, false, false));
+        let backdrop = if media_type == "movie" {
+            mx_backdrop.clone().or_else(|| tmdb_backdrop.clone())
+        } else {
+            tmdb_backdrop.clone().or_else(|| mx_backdrop.clone())
+        };
         if let Some(b) = backdrop.clone() {
             meta["background"] = json!(b);
         }
-        let landscape = backdrop_path
+
+        // Horizontal carousel art (`landscapePoster`): prefer a backdrop WITH title text when it
+        // exists (rare); otherwise prettiest textless, movie MediUX / series TMDB first.
+        let tmdb_titled_backdrop = pick_titled_image(img_pool.get("backdrops"), ImageKind::Backdrop)
+            .and_then(|f| img(Some(&json!(f)), "w780"));
+        let mx_titled_backdrop = mediux.and_then(|m| pick_mediux_titled(&m.backdrops, false));
+        let titled_landscape = if media_type == "movie" {
+            mx_titled_backdrop.or(tmdb_titled_backdrop)
+        } else {
+            tmdb_titled_backdrop.or(mx_titled_backdrop)
+        };
+        let tmdb_textless_landscape = tmdb_backdrop_path
             .as_ref()
             .and_then(|f| img(Some(&json!(f)), "w780"))
-            .or_else(|| img(d.get("backdrop_path"), "w780"))
-            .or(backdrop);
-        if let Some(l) = landscape {
+            .or_else(|| img(d.get("backdrop_path"), "w780"));
+        let mx_landscape = mediux.and_then(|m| {
+            pick_mediux(&m.backdrops, false, false).and_then(|u| {
+                let _ = &u;
+                Some(u)
+            })
+        });
+        let textless_landscape = if media_type == "movie" {
+            mx_landscape.or(tmdb_textless_landscape)
+        } else {
+            tmdb_textless_landscape.or(mx_landscape)
+        };
+        if let Some(l) = titled_landscape.or(textless_landscape).or(backdrop) {
             meta["landscapePoster"] = json!(l);
         }
 
         // Logo (title graphic) — Spanish first so it stays LATAM friendly.
-        if let Some(logo) = pick_image(d.pointer("/images/logos"), ImageKind::Logo)
+        let logo = pick_image(img_pool.get("logos"), ImageKind::Logo, false)
             .and_then(|f| img(Some(&json!(f)), "w500"))
-        {
+            .or_else(|| mediux.and_then(|m| pick_mediux(&m.logos, false, false)));
+        if let Some(logo) = logo {
             meta["logo"] = json!(logo);
         }
         set_if_missing(
@@ -667,6 +897,68 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
         let fallback_season_poster: Option<String> = chosen_poster.clone().or_else(|| {
             meta.get("poster").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|p| p.to_string())
         });
+        // MediUX season posters (fallback when TMDB has no poster for that season, e.g. the
+        // Apothecary Diaries seasons 2/3 that TMDB merges into one).
+        let mx_season_posters: HashMap<u32, String> = mediux
+            .map(|m| {
+                m.season_posters
+                    .iter()
+                    .filter_map(|(sn, list)| {
+                        pick_mediux_titled(list, true)
+                            .or_else(|| pick_mediux(list, true, true))
+                            .map(|u| (*sn, u))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Some anime shows are merged by TMDB into a single long season (e.g. 3 cours of 24 eps
+        // stored as TMDB Season 1 with 72 eps while IMDb/Cinemeta keeps seasons 1, 2, 3).
+        // Build the linear TMDB main-season episode list and per-Cinemeta-season offsets so
+        // Season 2 Episode 1 maps to TMDB S1E25 and S3E1 to S1E49 (same episode, right stills/text).
+        let mut tmdb_main_eps: Vec<Value> = Vec::new();
+        let mut tmdb_main_seasons: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if let Some(eps) = episodes {
+            let mut keys: Vec<&(u32, u32)> = eps.keys().filter(|(s, _)| *s > 0).collect();
+            keys.sort();
+            for k in keys {
+                tmdb_main_seasons.insert(k.0);
+                tmdb_main_eps.push(eps[k].clone());
+            }
+        }
+        // Cumulative offset (0-based) of each Cinemeta main season in its own episode order.
+        let mut cine_main_offsets: HashMap<u32, usize> = HashMap::new();
+        {
+            let mut counts: BTreeMap<u32, u32> = BTreeMap::new();
+            for v in videos.iter() {
+                if let Some(s) = v["season"].as_u64().filter(|s| *s > 0) {
+                    let e = v["episode"].as_u64().or_else(|| v["number"].as_u64()).unwrap_or(0) as u32;
+                    let c = counts.entry(s as u32).or_insert(0);
+                    if e > *c {
+                        *c = e;
+                    }
+                }
+            }
+            let mut acc = 0usize;
+            for (s, count) in counts {
+                cine_main_offsets.insert(s, acc);
+                acc += count as usize;
+            }
+        }
+        // MediUX titlecards: linear list across its merged main seasons + per-season presence.
+        let mut mx_linear_tc: Vec<String> = Vec::new();
+        let mut mx_has_season: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if let Some(m) = mediux {
+            let mut keys: Vec<&(u32, u32)> = m.titlecards.keys().filter(|(s, _)| *s > 0).collect();
+            keys.sort();
+            for k in keys {
+                mx_has_season.insert(k.0);
+                if let Some(url) = mediux_url(&m.titlecards[k], true) {
+                    mx_linear_tc.push(url);
+                } else {
+                    mx_linear_tc.push(String::new());
+                }
+            }
+        }
         for v in videos.iter_mut() {
             let season = v["season"].as_u64().map(|x| x as u32);
             let episode = v["episode"]
@@ -692,16 +984,44 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
                 let sp = season_posters
                     .and_then(|m| m.get(&s))
                     .cloned()
+                    .or_else(|| mx_season_posters.get(&s).cloned())
                     .or_else(|| fallback_season_poster.clone());
                 if let Some(sp) = sp {
                     if v.get("seasonPoster").map(empty).unwrap_or(true) {
                         v["seasonPoster"] = json!(sp);
                     }
                 }
-                if let Some(ep) = episodes.and_then(|m| m.get(&(s, e))) {
-                    // Prefer TMDB stills (w780) when available; Cinemeta metahub thumbnail otherwise.
-                    if let Some(st) = img(ep.get("still_path"), "w780") {
-                        v["thumbnail"] = json!(st);
+                // Direct (season, episode) lookup; if TMDB doesn't have this season at all, fall
+                // back to the sequential (linear) mapping across the merged TMDB season.
+                let mapped_ep: Option<Value> = episodes.and_then(|m| m.get(&(s, e))).cloned().or_else(|| {
+                    if s == 0 || tmdb_main_seasons.contains(&s) {
+                        return None;
+                    }
+                    let offset = *cine_main_offsets.get(&s)?;
+                    let idx = offset + e.saturating_sub(1) as usize;
+                    tmdb_main_eps.get(idx).cloned()
+                });
+                // MediUX titlecard for this episode (direct or sequential across merged seasons).
+                let mx_titlecard: Option<String> = mediux.and_then(|m| {
+                    if let Some(tc) = m.titlecards.get(&(s, e)) {
+                        return mediux_url(tc, true);
+                    }
+                    if s == 0 || mx_has_season.contains(&s) {
+                        return None;
+                    }
+                    let offset = *cine_main_offsets.get(&s)?;
+                    let idx = offset + e.saturating_sub(1) as usize;
+                    mx_linear_tc.get(idx).filter(|u| !u.is_empty()).cloned()
+                });
+                if let Some(tc) = mx_titlecard {
+                    v["thumbnail"] = json!(tc);
+                }
+                if let Some(ep) = mapped_ep.as_ref() {
+                    // TMDB still (w780) when available; without titlecard/ТMDB still -> Cinemeta thumb.
+                    if v.get("thumbnail").map(empty).unwrap_or(true) {
+                        if let Some(st) = img(ep.get("still_path"), "w780") {
+                            v["thumbnail"] = json!(st);
+                        }
                     }
                     // Spanish LATAM episode title/overview when TMDB has them.
                     if let Some(nm) = ep["name"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -780,7 +1100,12 @@ pub async fn fetch_enriched_meta(
         return None;
     }
     let base = cinemeta.unwrap_or_else(|| json!({ "id": id, "type": media_type, "name": id }));
-    Some(merge_meta(base, media_type, id, tmdb.as_ref()))
+    // MediUX needs the TMDB numeric id; it's the same id MediaUX uses for shows/movies.
+    let mediux = match tmdb.as_ref() {
+        Some(t) => fetch_mediux(client, t.tmdb_id, media_type).await,
+        None => None,
+    };
+    Some(merge_meta(base, media_type, id, tmdb.as_ref(), mediux.as_ref()))
 }
 
 #[cfg(test)]
@@ -808,6 +1133,7 @@ mod tests {
         let mut posters = HashMap::new();
         posters.insert(1u32, "https://image.tmdb.org/t/p/w342/p1.jpg".to_string());
         let tmdb = TmdbStuff {
+            tmdb_id: 1,
             details: json!({
                 "name": "Show", "overview": "Una serie", "first_air_date": "2020-01-01", "last_air_date": "2021-05-01",
                 "poster_path": "/p.jpg", "backdrop_path": "/b.jpg",
@@ -819,8 +1145,9 @@ mod tests {
             episodes,
             certification: Some("TV-14".into()),
             anime_poster: None,
+            images: json!({}),
         };
-        let meta = merge_meta(base, "series", "tt1", Some(&tmdb));
+        let meta = merge_meta(base, "series", "tt1", Some(&tmdb), None);
         let v = meta["videos"].as_array().unwrap();
         assert_eq!(v.len(), 2);
         assert_eq!(v[0]["title"], "Piloto");
@@ -847,33 +1174,72 @@ mod tests {
             {"file_path": "/none.jpg", "iso_639_1": null, "vote_average": 6.0, "width": 800, "aspect_ratio": 0.67}
         ]);
         // v0.9.5: textless artwork wins over localized posters.
-        assert_eq!(pick_image(Some(&imgs), ImageKind::Poster).as_deref(), Some("/none.jpg"));
+        assert_eq!(pick_image(Some(&imgs), ImageKind::Poster, false).as_deref(), Some("/none.jpg"));
         assert_eq!(pick_textless_image(Some(&imgs), ImageKind::Poster).as_deref(), Some("/none.jpg"));
         let imgs2 = json!([
             {"file_path": "/a.jpg", "iso_639_1": "", "vote_average": 5.0, "width": 800},
             {"file_path": "/b.jpg", "iso_639_1": "", "vote_average": 8.0, "width": 800}
         ]);
-        assert_eq!(pick_image(Some(&imgs2), ImageKind::Poster).as_deref(), Some("/b.jpg"));
-        assert_eq!(pick_image(None, ImageKind::Poster), None);
+        assert_eq!(pick_image(Some(&imgs2), ImageKind::Poster, false).as_deref(), Some("/b.jpg"));
+        assert_eq!(pick_image(None, ImageKind::Poster, false), None);
         // Logos: Spanish first.
         let logos = json!([
             {"file_path": "/l_en.png", "iso_639_1": "en", "vote_average": 5.0, "width": 800},
             {"file_path": "/l_es.png", "iso_639_1": "es", "vote_average": 5.0, "width": 800}
         ]);
-        assert_eq!(pick_image(Some(&logos), ImageKind::Logo).as_deref(), Some("/l_es.png"));
+        assert_eq!(pick_image(Some(&logos), ImageKind::Logo, false).as_deref(), Some("/l_es.png"));
+        assert_eq!(pick_titled_image(Some(&imgs), ImageKind::Poster).as_deref(), Some("/en.jpg"));
+    }
+
+    #[test]
+    fn remaps_merged_tmdb_season_for_split_cinemeta_seasons() {
+        let base = json!({
+            "id": "tt5", "type": "series", "name": "Anime",
+            "videos": [
+                {"id": "tt5:1:1", "name": "S1E1", "season": 1, "episode": 1},
+                {"id": "tt5:1:2", "name": "S1E2", "season": 1, "episode": 2},
+                {"id": "tt5:2:1", "name": "S2E1", "season": 2, "episode": 1},
+                {"id": "tt5:2:2", "name": "S2E2", "season": 2, "episode": 2}
+            ]
+        });
+        let mut episodes = HashMap::new();
+        for (n, name) in [(1u32, "Uno"), (2, "Dos"), (3, "Tres"), (4, "Cuatro")] {
+            episodes.insert((1u32, n), json!({"name": name, "overview": format!("ov{n}"), "still_path": format!("/s{n}.jpg")}));
+        }
+        let tmdb = TmdbStuff {
+            tmdb_id: 5,
+            details: json!({"name": "Anime"}),
+            season_posters: HashMap::new(),
+            episodes,
+            certification: None,
+            anime_poster: None,
+            images: json!({}),
+        };
+        let meta = merge_meta(base, "series", "tt5", Some(&tmdb), None);
+        let v = meta["videos"].as_array().unwrap();
+        assert_eq!(v[0]["title"], "Uno");
+        assert_eq!(v[1]["title"], "Dos");
+        // Season 2 maps sequentially into TMDB's merged Season 1 (ep 3 and 4).
+        assert_eq!(v[2]["title"], "Tres");
+        assert_eq!(v[2]["thumbnail"], "https://image.tmdb.org/t/p/w780/s3.jpg");
+        assert_eq!(v[3]["title"], "Cuatro");
+        assert_eq!(v[3]["episode"], 2);
+        assert_eq!(v[3]["season"], 2);
     }
 
     #[test]
     fn never_overwrites_cinemeta_values() {
         let base = json!({"id": "tt2", "type": "movie", "name": "Mi Nombre", "poster": "https://mine/p.jpg", "description": "Mía"});
         let tmdb = TmdbStuff {
+            tmdb_id: 2,
             details: json!({"title": "Other", "overview": "Otra", "poster_path": "/p.jpg", "release_date": "1999-03-31", "runtime": 136}),
             season_posters: HashMap::new(),
             episodes: HashMap::new(),
             certification: None,
             anime_poster: None,
+            images: json!({}),
         };
-        let meta = merge_meta(base, "movie", "tt2", Some(&tmdb));
+        let meta = merge_meta(base, "movie", "tt2", Some(&tmdb), None);
         // v0.9.4: TMDB (es-MX) wins for name/description AND for the poster (best artwork replaces
         // the old provider); Cinemeta poster only survives when TMDB has no images at all.
         assert_eq!(meta["name"], "Other");
