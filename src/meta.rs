@@ -29,35 +29,72 @@ fn empty(v: &Value) -> bool {
     }
 }
 
-/// Score a TMDB image: Spanish text wins (LATAM friendly), then textless, then English, then
-/// others; burn in community rating and resolution so the prettiest/highest-quality artwork wins.
-fn score_image(img: &Value) -> i32 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    Poster,
+    Backdrop,
+    Logo,
+}
+
+/// Score a TMDB image for picking "the prettiest" artwork of each aspect ratio. The user prefers
+/// TEXT-FREE artwork (no title/language text burned in), so textless images win; rating and
+/// resolution break ties, and the aspect ratio must match the slot (2:3 poster, 16:9 backdrop).
+fn score_image(img: &Value, kind: ImageKind) -> i32 {
     let lang = img["iso_639_1"].as_str().unwrap_or("");
-    let mut s: i32 = match lang {
-        "es" | "es-MX" | "es-ES" => 100,
-        "" => 70,
-        "en" => 50,
-        _ => 20,
+    let mut s: i32 = if kind == ImageKind::Logo {
+        // Logos ARE the title graphic: Spanish first, then English, then textless marks.
+        match lang {
+            "es" | "es-MX" | "es-ES" => 100,
+            "en" => 80,
+            "" => 60,
+            _ => 20,
+        }
+    } else {
+        // Posters/backdrops: textless artwork is what he wants; localized text only as fallback.
+        match lang {
+            "" => 100,
+            "es" | "es-MX" | "es-ES" => 65,
+            "en" => 45,
+            _ => 20,
+        }
     };
-    s += (img["vote_average"].as_f64().unwrap_or(0.0) * 10.0) as i32;
+    s += (img["vote_average"].as_f64().unwrap_or(0.0) * 8.0) as i32;
     let w = img["width"].as_u64().unwrap_or(0);
     if w >= 1000 {
-        s += 10;
+        s += 12;
     } else if w >= 500 {
-        s += 5;
+        s += 6;
     }
-    if img["aspect_ratio"].as_f64().map(|a| (a - 1.5).abs() < 0.35).unwrap_or(true) {
-        s += 5;
+    let ratio = img["aspect_ratio"].as_f64().unwrap_or(0.0);
+    if ratio > 0.0 {
+        let good = match kind {
+            ImageKind::Poster => (0.62..=0.74).contains(&ratio),
+            ImageKind::Backdrop => (1.6..=1.9).contains(&ratio),
+            ImageKind::Logo => true,
+        };
+        if good {
+            s += 10;
+        }
     }
     s
 }
 
-/// Pick the best `file_path` out of a TMDB `images[]` array.
-fn pick_image(images: Option<&Value>) -> Option<String> {
+/// Pick the best `file_path` out of a TMDB `images[]` array for the given slot.
+fn pick_image(images: Option<&Value>, kind: ImageKind) -> Option<String> {
     let arr = images?.as_array()?;
     arr.iter()
         .filter(|i| i["file_path"].as_str().map(|p| !p.is_empty()).unwrap_or(false))
-        .max_by_key(|i| score_image(i))
+        .max_by_key(|i| score_image(i, kind))
+        .and_then(|i| i["file_path"].as_str().map(|p| p.to_string()))
+}
+
+/// Best TEXT-FREE (language-less) image for the slot, if any exists.
+fn pick_textless_image(images: Option<&Value>, kind: ImageKind) -> Option<String> {
+    let arr = images?.as_array()?;
+    arr.iter()
+        .filter(|i| i["iso_639_1"].as_str().map(|l| l.is_empty()).unwrap_or(true))
+        .filter(|i| i["file_path"].as_str().map(|p| !p.is_empty()).unwrap_or(false))
+        .max_by_key(|i| score_image(i, kind))
         .and_then(|i| i["file_path"].as_str().map(|p| p.to_string()))
 }
 
@@ -323,7 +360,7 @@ async fn fetch_tmdb(
             // language-neutral poster from the show details already stored above).
             if let Some(p) = images
                 .as_ref()
-                .and_then(|i| pick_image(i.get("posters")))
+                .and_then(|i| pick_image(i.get("posters"), ImageKind::Poster))
                 .and_then(|f| img(Some(&json!(f)), "w780"))
             {
                 season_posters.insert(sn, p);
@@ -415,27 +452,33 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
             meta["description"] = json!(ov);
         }
 
-        // Poster: anime cover (Jikan/MAL) > TMDB best poster (Spanish > textless > English, vote)
-        // > TMDB default poster > Cinemeta poster.
-        let tmdb_images_poster = pick_image(d.pointer("/images/posters"))
+        // Poster: prettiest TEXT-FREE TMDB poster first; else anime MAL cover; else best any-language
+        // TMDB poster; else TMDB default poster; else keep Cinemeta/Metahub poster.
+        let tmdb_textless_poster = pick_textless_image(d.pointer("/images/posters"), ImageKind::Poster)
             .and_then(|f| img(Some(&json!(f)), "w780"));
-        let poster = tmdb
-            .and_then(|t| t.anime_poster.clone())
-            .or(tmdb_images_poster.clone())
+        let tmdb_any_poster = pick_image(d.pointer("/images/posters"), ImageKind::Poster)
+            .and_then(|f| img(Some(&json!(f)), "w780"));
+        let poster = tmdb_textless_poster
+            .or_else(|| tmdb.and_then(|t| t.anime_poster.clone()))
+            .or(tmdb_any_poster)
             .or_else(|| img(d.get("poster_path"), "w780"));
         chosen_poster = poster.clone();
         if let Some(p) = poster {
             meta["poster"] = json!(p);
         }
 
-        // Backdrops: best TMDB backdrop (textless/high vote preferred) > default backdrop.
-        let best_backdrop = pick_image(d.pointer("/images/backdrops"))
-            .and_then(|f| img(Some(&json!(f)), "w1280"));
-        let backdrop = best_backdrop.or_else(|| img(d.get("backdrop_path"), "w1280"));
+        // Backdrops: best text-free 16:9 artwork (vote + resolution), else default backdrop.
+        let backdrop_path = pick_textless_image(d.pointer("/images/backdrops"), ImageKind::Backdrop)
+            .or_else(|| pick_image(d.pointer("/images/backdrops"), ImageKind::Backdrop));
+        let backdrop = backdrop_path
+            .as_ref()
+            .and_then(|f| img(Some(&json!(f)), "w1280"))
+            .or_else(|| img(d.get("backdrop_path"), "w1280"));
         if let Some(b) = backdrop.clone() {
             meta["background"] = json!(b);
         }
-        let landscape = pick_image(d.pointer("/images/backdrops"))
+        let landscape = backdrop_path
+            .as_ref()
             .and_then(|f| img(Some(&json!(f)), "w780"))
             .or_else(|| img(d.get("backdrop_path"), "w780"))
             .or(backdrop);
@@ -443,8 +486,10 @@ fn merge_meta(mut meta: Value, media_type: &str, id: &str, tmdb: Option<&TmdbStu
             meta["landscapePoster"] = json!(l);
         }
 
-        // Logo: best scored TMDB logo (Spanish first).
-        if let Some(logo) = pick_image(d.pointer("/images/logos")).and_then(|f| img(Some(&json!(f)), "w500")) {
+        // Logo (title graphic) — Spanish first so it stays LATAM friendly.
+        if let Some(logo) = pick_image(d.pointer("/images/logos"), ImageKind::Logo)
+            .and_then(|f| img(Some(&json!(f)), "w500"))
+        {
             meta["logo"] = json!(logo);
         }
         set_if_missing(
@@ -795,19 +840,27 @@ mod tests {
     }
 
     #[test]
-    fn picks_spanish_poster_first_then_votes() {
+    fn picks_best_artwork_per_slot() {
         let imgs = json!([
             {"file_path": "/en.jpg", "iso_639_1": "en", "vote_average": 9.0, "width": 2000, "aspect_ratio": 0.67},
             {"file_path": "/es.jpg", "iso_639_1": "es", "vote_average": 5.0, "width": 1000, "aspect_ratio": 0.67},
             {"file_path": "/none.jpg", "iso_639_1": null, "vote_average": 6.0, "width": 800, "aspect_ratio": 0.67}
         ]);
-        assert_eq!(pick_image(Some(&imgs)).as_deref(), Some("/es.jpg"));
+        // v0.9.5: textless artwork wins over localized posters.
+        assert_eq!(pick_image(Some(&imgs), ImageKind::Poster).as_deref(), Some("/none.jpg"));
+        assert_eq!(pick_textless_image(Some(&imgs), ImageKind::Poster).as_deref(), Some("/none.jpg"));
         let imgs2 = json!([
-            {"file_path": "/a.jpg", "iso_639_1": null, "vote_average": 5.0, "width": 800},
-            {"file_path": "/b.jpg", "iso_639_1": null, "vote_average": 8.0, "width": 800}
+            {"file_path": "/a.jpg", "iso_639_1": "", "vote_average": 5.0, "width": 800},
+            {"file_path": "/b.jpg", "iso_639_1": "", "vote_average": 8.0, "width": 800}
         ]);
-        assert_eq!(pick_image(Some(&imgs2)).as_deref(), Some("/b.jpg"));
-        assert_eq!(pick_image(None), None);
+        assert_eq!(pick_image(Some(&imgs2), ImageKind::Poster).as_deref(), Some("/b.jpg"));
+        assert_eq!(pick_image(None, ImageKind::Poster), None);
+        // Logos: Spanish first.
+        let logos = json!([
+            {"file_path": "/l_en.png", "iso_639_1": "en", "vote_average": 5.0, "width": 800},
+            {"file_path": "/l_es.png", "iso_639_1": "es", "vote_average": 5.0, "width": 800}
+        ]);
+        assert_eq!(pick_image(Some(&logos), ImageKind::Logo).as_deref(), Some("/l_es.png"));
     }
 
     #[test]
