@@ -173,7 +173,9 @@ impl MiruroClient {
                     is_torrent: false,
                     // Heavily prioritized anime fallback when Consumet mirrors hit 451 / fail.
                     cdn_rank: if is_dub { 115 } else { 108 },
-                    known_size: None, extra_headers: Vec::new(), });
+                    known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            });
             }
 
             for (sub_url, lang, label) in tr.subtitles {

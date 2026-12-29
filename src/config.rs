@@ -121,6 +121,7 @@ struct FileConfig {
     torrent_proxy: Option<String>,
     torrent_preflight: Option<bool>,
     enable_precache_next_episode: Option<bool>,
+    torrent_idle_cleanup_mins: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +217,8 @@ pub struct AppConfig {
     pub torrent_preflight: bool,
     /// After serving a series episode, warm the stream bundle of the next episode in background.
     pub enable_precache_next_episode: bool,
+    /// Torrents not streamed/used for this many minutes are removed by the periodic cleanup.
+    pub torrent_idle_cleanup_mins: u64,
 }
 
 impl AppConfig {
@@ -654,6 +657,10 @@ impl AppConfig {
         let enable_precache_next_episode = parse_env_bool("ENABLE_PRECACHE_NEXT_EPISODE")?
             .or(file_cfg.enable_precache_next_episode)
             .unwrap_or(true);
+        let torrent_idle_cleanup_mins = parse_env_u64("TORRENT_IDLE_CLEANUP_MINS")?
+            .or(file_cfg.torrent_idle_cleanup_mins)
+            .unwrap_or(120)
+            .clamp(5, 24 * 60 * 7);
 
         Ok(Self {
             secret_key,
@@ -737,6 +744,7 @@ impl AppConfig {
             torrent_proxy,
             torrent_preflight,
             enable_precache_next_episode,
+            torrent_idle_cleanup_mins,
         })
     }
 
@@ -825,6 +833,7 @@ impl AppConfig {
             torrent_proxy: None,
             torrent_preflight: true,
             enable_precache_next_episode: true,
+            torrent_idle_cleanup_mins: 120,
         }
     }
 }

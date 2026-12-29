@@ -94,6 +94,9 @@ pub struct ResolvedStream {
     /// Extra upstream request headers required by some CDNs (e.g. vimeos `X-XVS-Playback`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_headers: Vec<(String, String)>,
+    /// Visual/HDR tags discovered by probing (e.g. "HDR10", "HLG", "DV").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visual_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

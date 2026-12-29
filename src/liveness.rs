@@ -47,20 +47,22 @@ pub struct ProbeOutcome {
     pub vcodec: Option<String>,
     /// Audio codec advertised by the HLS master `CODECS="..."` attribute (AAC / AC3 / EAC3 / Opus).
     pub acodec: Option<String>,
+    /// HDR flavor advertised by the HLS master (HDR10 / HDR10+ / HLG / DV).
+    pub hdr: Option<String>,
 }
 
 impl ProbeOutcome {
     fn alive(max_height: Option<u32>) -> Self {
-        Self { liveness: Liveness::Alive, max_height, vcodec: None, acodec: None }
+        Self { liveness: Liveness::Alive, max_height, vcodec: None, acodec: None, hdr: None }
     }
-    fn alive_hls(height: Option<u32>, vcodec: Option<String>, acodec: Option<String>) -> Self {
-        Self { liveness: Liveness::Alive, max_height: height, vcodec, acodec }
+    fn alive_hls(height: Option<u32>, vcodec: Option<String>, acodec: Option<String>, hdr: Option<String>) -> Self {
+        Self { liveness: Liveness::Alive, max_height: height, vcodec, acodec, hdr }
     }
     fn dead() -> Self {
-        Self { liveness: Liveness::Dead, max_height: None, vcodec: None, acodec: None }
+        Self { liveness: Liveness::Dead, max_height: None, vcodec: None, acodec: None, hdr: None }
     }
     fn unknown() -> Self {
-        Self { liveness: Liveness::Unknown, max_height: None, vcodec: None, acodec: None }
+        Self { liveness: Liveness::Unknown, max_height: None, vcodec: None, acodec: None, hdr: None }
     }
 }
 
@@ -69,6 +71,39 @@ pub struct HlsMasterInfo {
     pub max_height: Option<u32>,
     pub vcodec: Option<String>,
     pub acodec: Option<String>,
+    pub hdr: Option<String>,
+}
+
+/// HDR flavor of a `#EXT-X-STREAM-INF` line: Dolby Vision via `dvh1/dvh5/dvhe/dvav` codecs,
+/// `VIDEO-RANGE=PQ` (HDR10/HDR10+), `VIDEO-RANGE=HLG`, or explicit `HDR10+` text.
+fn variant_hdr(line: &str) -> Option<String> {
+    let up = line.to_ascii_uppercase();
+    if up.contains("DVH1") || up.contains("DVH5") || up.contains("DVHE") || up.contains("DVAV") || up.contains("DOLBY") {
+        return Some("DV".to_string());
+    }
+    if up.contains("HDR10+") || up.contains("HDR10PLUS") {
+        return Some("HDR10+".to_string());
+    }
+    if let Some(pos) = up.find("VIDEO-RANGE=") {
+        let rest = &up[pos + "VIDEO-RANGE=".len()..];
+        if rest.starts_with("PQ") {
+            return Some("HDR10".to_string());
+        }
+        if rest.starts_with("HLG") {
+            return Some("HLG".to_string());
+        }
+    }
+    None
+}
+
+fn hdr_score(hdr: Option<&str>) -> u8 {
+    match hdr {
+        Some("DV") => 4,
+        Some("HDR10+") => 3,
+        Some("HDR10") => 2,
+        Some("HLG") => 1,
+        _ => 0,
+    }
 }
 
 fn codec_from_tag(tok: &str) -> Option<(bool, String)> {
@@ -107,9 +142,10 @@ fn codec_from_tag(tok: &str) -> Option<(bool, String)> {
 
 /// Parses every `#EXT-X-STREAM-INF` line and keeps the codecs of the highest-resolution variant.
 pub fn hls_master_info(playlist: &str) -> HlsMasterInfo {
-    let mut best: Option<(u32, Option<String>, Option<String>)> = None;
+    let mut best: Option<(u32, u8, Option<String>, Option<String>, Option<String>)> = None;
     let mut any_v: Option<String> = None;
     let mut any_a: Option<String> = None;
+    let mut any_h: Option<String> = None;
     for line in playlist.lines() {
         let trimmed = line.trim_start();
         if !trimmed.starts_with("#EXT-X-STREAM-INF") {
@@ -140,41 +176,45 @@ pub fn hls_master_info(playlist: &str) -> HlsMasterInfo {
                 }
             }
         }
+        let hdr = variant_hdr(trimmed);
+        let hs = hdr_score(hdr.as_deref());
         if any_v.is_none() { any_v = vcodec.clone(); }
         if any_a.is_none() { any_a = acodec.clone(); }
+        if any_h.is_none() { any_h = hdr.clone(); }
         match &best {
-            Some((h, _, _)) if *h >= height => {}
-            _ => best = Some((height, vcodec, acodec)),
+            Some((h, sc, _, _, _)) if (*h, *sc) >= (height, hs) => {}
+            _ => best = Some((height, hs, vcodec, acodec, hdr)),
         }
     }
     match best {
-        Some((h, v, a)) => HlsMasterInfo {
+        Some((h, _, v, a, hdr)) => HlsMasterInfo {
             max_height: (h > 0).then_some(h),
             vcodec: v.or(any_v),
             acodec: a.or(any_a),
+            hdr: hdr.or(any_h),
         },
-        None => HlsMasterInfo { max_height: None, vcodec: any_v, acodec: any_a },
+        None => HlsMasterInfo { max_height: None, vcodec: any_v, acodec: any_a, hdr: any_h },
     }
 }
 
-/// Extracts the highest `RESOLUTION=WxH` height from an HLS master playlist.
 pub fn hls_master_max_height(playlist: &str) -> Option<u32> {
     hls_master_info(playlist).max_height
 }
 
-type Verdict = (Liveness, Option<u32>, Option<String>, Option<String>);
+type Verdict = (Liveness, Option<u32>, Option<String>, Option<String>, Option<String>);
 
 fn cached_verdict(raw: Option<&str>) -> Option<Verdict> {
     match raw {
-        Some("0") => Some((Liveness::Dead, None, None, None)),
-        Some("1") => Some((Liveness::Alive, None, None, None)),
+        Some("0") => Some((Liveness::Dead, None, None, None, None)),
+        Some("1") => Some((Liveness::Alive, None, None, None, None)),
         Some(v) if v.starts_with("1:") => {
-            // "1:<height>:<vcodec>:<acodec>" (older entries are just "1:<height>")
-            let mut it = v[2..].splitn(3, ':');
+            // "1:<height>:<vcodec>:<acodec>[:<hdr>]" (older entries have fewer parts)
+            let mut it = v[2..].splitn(4, ':');
             let h = it.next().and_then(|t| t.parse::<u32>().ok()).filter(|h| *h > 0);
             let vc = it.next().filter(|t| !t.is_empty()).map(|t| t.to_string());
             let ac = it.next().filter(|t| !t.is_empty()).map(|t| t.to_string());
-            Some((Liveness::Alive, h, vc, ac))
+            let hdr = it.next().filter(|t| !t.is_empty()).map(|t| t.to_string());
+            Some((Liveness::Alive, h, vc, ac, hdr))
         }
         _ => None,
     }
@@ -183,10 +223,11 @@ fn cached_verdict(raw: Option<&str>) -> Option<Verdict> {
 fn verdict_to_cache_value(outcome: &ProbeOutcome) -> Option<String> {
     match outcome.liveness {
         Liveness::Alive => Some(format!(
-            "1:{}:{}:{}",
+            "1:{}:{}:{}:{}",
             outcome.max_height.unwrap_or(0),
             outcome.vcodec.clone().unwrap_or_default(),
-            outcome.acodec.clone().unwrap_or_default()
+            outcome.acodec.clone().unwrap_or_default(),
+            outcome.hdr.clone().unwrap_or_default()
         )),
         Liveness::Dead => Some("0".to_string()),
         Liveness::Unknown => None,
@@ -266,7 +307,7 @@ pub async fn probe_stream(client: &reqwest::Client, stream: &ResolvedStream) -> 
         if is_hls {
             if trimmed.starts_with("#EXTM3U") {
                 let info = hls_master_info(&text);
-                return ProbeOutcome::alive_hls(info.max_height, info.vcodec, info.acodec);
+                return ProbeOutcome::alive_hls(info.max_height, info.vcodec, info.acodec, info.hdr);
             }
             if trimmed.is_empty() {
                 return ProbeOutcome::unknown();
@@ -314,7 +355,7 @@ pub async fn filter_live_streams(
     for (i, s) in streams.iter().enumerate() {
         // Torrents are validated by the embedded engine when played; never HTTP-probe a magnet.
         if s.is_torrent {
-            verdicts.push(Some((Liveness::Alive, None, None, None)));
+            verdicts.push(Some((Liveness::Alive, None, None, None, None)));
             continue;
         }
         let verdict = cached_verdict(cache.get_kv(&cache_key(&s.url)).as_deref());
@@ -340,7 +381,7 @@ pub async fn filter_live_streams(
         for (i, stream, cache, outcome) in list {
             match outcome {
                 Ok(o) => {
-                    verdicts[i] = Some((o.liveness, o.max_height, o.vcodec.clone(), o.acodec.clone()));
+                    verdicts[i] = Some((o.liveness, o.max_height, o.vcodec.clone(), o.acodec.clone(), o.hdr.clone()));
                     store_verdict(&cache, &stream.url, &o);
                 }
                 Err(_) => pending.push(stream),
@@ -370,8 +411,8 @@ pub async fn filter_live_streams(
         .into_iter()
         .zip(verdicts)
         .filter_map(|(mut s, verdict)| match verdict {
-            Some((Liveness::Dead, _, _, _)) => None,
-            Some((_, h, vc, ac)) => {
+            Some((Liveness::Dead, _, _, _, _)) => None,
+            Some((_, h, vc, ac, hdr)) => {
                 if let Some(h) = h.filter(|h| *h > 0) {
                     // Trust the playlist over provider guesses (sites overstate quality constantly).
                     s.height = h;
@@ -385,6 +426,11 @@ pub async fn filter_live_streams(
                 }
                 if let Some(ac) = ac {
                     s.audio_codec = ac;
+                }
+                if let Some(hdr) = hdr {
+                    if !s.visual_tags.iter().any(|t| t == &hdr) {
+                        s.visual_tags.push(hdr);
+                    }
                 }
                 Some(s)
             }
@@ -424,13 +470,23 @@ mod tests {
     }
 
     #[test]
+    fn detects_hdr_and_prefers_hdr_on_tie() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160,CODECS=\"hev1.2.4.L153.B0,ec-3\"\nsdr.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=3840x2160,CODECS=\"hev1.2.4.L153.B0,ec-3\",VIDEO-RANGE=PQ\nhdr.m3u8\n";
+        let info = hls_master_info(master);
+        assert_eq!(info.max_height, Some(2160));
+        assert_eq!(info.hdr.as_deref(), Some("HDR10"));
+        let dv = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000,RESOLUTION=1920x1080,CODECS=\"dvh1.05.06,ec-3\"\ndv.m3u8\n";
+        assert_eq!(hls_master_info(dv).hdr.as_deref(), Some("DV"));
+    }
+
+    #[test]
     fn cached_verdict_formats() {
-        assert_eq!(cached_verdict(Some("0")), Some((Liveness::Dead, None, None, None)));
-        assert_eq!(cached_verdict(Some("1")), Some((Liveness::Alive, None, None, None)));
-        assert_eq!(cached_verdict(Some("1:1080")), Some((Liveness::Alive, Some(1080), None, None)));
+        assert_eq!(cached_verdict(Some("0")), Some((Liveness::Dead, None, None, None, None)));
+        assert_eq!(cached_verdict(Some("1")), Some((Liveness::Alive, None, None, None, None)));
+        assert_eq!(cached_verdict(Some("1:1080")), Some((Liveness::Alive, Some(1080), None, None, None)));
         assert_eq!(
-            cached_verdict(Some("1:1080:HEVC:AAC")),
-            Some((Liveness::Alive, Some(1080), Some("HEVC".into()), Some("AAC".into())))
+            cached_verdict(Some("1:1080:HEVC:AAC:HDR10")),
+            Some((Liveness::Alive, Some(1080), Some("HEVC".into()), Some("AAC".into()), Some("HDR10".into())))
         );
         assert_eq!(cached_verdict(None), None);
     }
@@ -466,7 +522,8 @@ mod tests {
             cdn_rank: 70,
             known_size: Some(9_000_000_000),
             extra_headers: Vec::new(),
-        };
+                visual_tags: Vec::new(),
+            };
         let out = filter_live_streams(&client, Arc::new(cache), vec![torrent_stream.clone()]).await;
         assert_eq!(out.len(), 1);
         assert!(out[0].is_torrent);

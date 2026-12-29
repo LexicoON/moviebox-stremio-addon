@@ -235,7 +235,8 @@ pub fn stream_from_json(item: &Value) -> Option<(u32, ResolvedStream)> {
         cdn_rank: 0,
         known_size: size,
         extra_headers: Vec::new(),
-    };
+                visual_tags: Vec::new(),
+            };
     Some((seeders, stream))
 }
 

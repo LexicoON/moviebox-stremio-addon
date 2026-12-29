@@ -240,7 +240,9 @@ fn test_global_english_first_ranking_and_subtitle_sorting() {
             is_hls: false,
             is_torrent: false,
             cdn_rank: 95,
-            known_size: None, extra_headers: Vec::new(), }
+            known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            }
     };
 
     let s_en = mk("MovieBox", "English", false, false, 1080, "H.264");
@@ -491,7 +493,7 @@ async fn test_stremio_manifest_auth_caching_prewarm_and_cors() {
     let man_json: Value = serde_json::from_slice(&man_body).unwrap();
     assert_eq!(man_json["id"], "org.personal.moviebox.stremio");
     assert!(man_json["description"].as_str().unwrap().contains("Netflix Auto-Failover (bingeGroup)"));
-    assert_eq!(man_json["resources"], serde_json::json!(["stream", "subtitles"]));
+    assert_eq!(man_json["resources"], serde_json::json!(["stream", "subtitles", "meta"]));
     assert_eq!(man_json["types"], serde_json::json!(["movie", "series"]));
     assert_eq!(man_json["idPrefixes"], serde_json::json!(["tt"]));
 
@@ -1898,7 +1900,9 @@ async fn test_phase2_new_provider_parsers_and_consumet() {
         is_hls: true,
         is_torrent: false,
         cdn_rank: 115,
-        known_size: None, extra_headers: Vec::new(), };
+        known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            };
     let mut mb_stream = mr_stream.clone();
     mb_stream.provider = "MovieBox".to_string();
     mb_stream.cdn_rank = 95;
@@ -2043,7 +2047,9 @@ async fn test_aniwatch_superembed_smashystream_and_direct_link_mode() {
             is_hls: url.ends_with(".m3u8"),
             is_torrent: false,
             cdn_rank: 95,
-            known_size: None, extra_headers: Vec::new(), }
+            known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            }
     };
     let s_open = mk_stream("https://open-cdn.example/movie.mp4", None, None, None, false);
     let s_ref = mk_stream("https://locked.example/movie.m3u8", Some("https://site.example/"), None, None, false);
@@ -2371,7 +2377,9 @@ fn test_sanitize_media_url_workers_rank_dramachi_match_and_not_web_ready() {
         is_hls: false,
         is_torrent: false,
         cdn_rank: 84,
-        known_size: None, extra_headers: Vec::new(), };
+        known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            };
 
     let mp4_aac = format_stremio_stream(&mk("MP4", "H.264", "AAC"), "https://x/a.mp4".into(), true);
     assert_eq!(mp4_aac.behavior_hints.as_ref().unwrap().not_web_ready, None);
@@ -2604,7 +2612,9 @@ async fn test_swr_single_dramachi_title_fetch_and_direct_mode_prewarm() {
             is_hls: false,
             is_torrent: false,
             cdn_rank: 88,
-            known_size: None, extra_headers: Vec::new(), }],
+            known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            }],
         subtitles: Vec::new(),
         expires_at: now_unix_secs().saturating_sub(120),
     };
@@ -2675,7 +2685,9 @@ fn test_canonical_audio_labels_and_aio_filename_hint() {
         is_hls: false,
         is_torrent: false,
         cdn_rank: 95,
-        known_size: None, extra_headers: Vec::new(), };
+        known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            };
 
     // Series: SxxExx + resolution + codec + Latino language token
     let ep = format_stremio_stream_for_content(
@@ -2817,7 +2829,8 @@ async fn torrent_play_target_routes_to_torrent_engine_and_503_when_disabled() {
         cdn_rank: 70,
         known_size: Some(9_000_000_000),
         extra_headers: Vec::new(),
-    };
+                visual_tags: Vec::new(),
+            };
     assert!(!moviebox_stremio_addon::providers::is_direct_link_safe(&torrent_stream, true));
     let formatted = moviebox_stremio_addon::providers::ranking::format_stremio_stream_for_content(
         &torrent_stream,

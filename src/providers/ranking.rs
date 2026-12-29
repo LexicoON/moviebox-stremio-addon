@@ -576,7 +576,8 @@ fn format_stremio_stream_inner(
         h if h >= 720 => "💿 720p".to_string(),
         _ => res_badge.clone(),
     };
-    let name = format!("{torrent_badge}🍿 MovieBox\n{speed_icon} {short_prov}");
+    let flags = language_emojis(stream);
+    let name = format!("{torrent_badge}🍿 MovieBox\n{speed_icon} {short_prov} • {aio_res} • {flags}");
 
     let size_part = stream
         .file_size
@@ -609,10 +610,17 @@ fn format_stremio_stream_inner(
         .filename
         .clone()
         .unwrap_or_else(|| format!("{} ({})", stream.format, stream.codec));
+    let hdr_part = if stream.visual_tags.is_empty() {
+        String::new()
+    } else {
+        format!(" • {}", stream.visual_tags.join(" • "))
+    };
+    let mark_part = upscale_mark(stream)
+        .map(|m| format!(" • {m}"))
+        .unwrap_or_default();
     let description = format!(
-        "🎬 {aio_res} • {}{size_part}{webos_ok}\n🌍 {}\n⚡ {title_line}\n🏷️ {provider_badge}",
+        "🎬 {aio_res} • {}{hdr_part}{size_part}{webos_ok}\n🌍 {flags}\n🏷️ {provider_badge}{mark_part}\n⚡ {title_line}",
         stream.codec,
-        language_emojis(stream)
     );
 
     let binge_group = explicit_binge_group.unwrap_or_else(|| {
@@ -641,6 +649,25 @@ fn format_stremio_stream_inner(
             not_web_ready: if is_web_ready { None } else { Some(true) },
         }),
     }
+}
+
+/// Marks streams that are likely AI-upscaled / fake-HDR (Torrentio & co. tag them in the name) or
+/// HTTP HLS "4K" in H.264 from re-encoding sites (almost always upscaled from 1080p). They are
+/// kept as manual fallback, only labelled.
+fn upscale_mark(stream: &ResolvedStream) -> Option<&'static str> {
+    let fname = stream.filename.as_deref().unwrap_or("").to_ascii_lowercase();
+    let suspicious = ["upscal", "ai upsc", "ai-upsc", "ai.upsc", "fake hdr", "fakehdr", "hdr fake", "ia upsc", "ai-enhanced", "ai enhanced", "ai hdr", "ai-hdr"];
+    let mut hay = fname.clone();
+    hay.push(' ');
+    hay.push_str(&stream.url.to_ascii_lowercase());
+    if suspicious.iter().any(|t| hay.contains(t)) || hay.contains(".ai.") || hay.contains("-ai.") || hay.contains(" aienhance") {
+        return Some("🤖 IA/reesc");
+    }
+    let vc = stream.codec.to_ascii_uppercase();
+    if stream.height >= 2160 && !stream.is_torrent && (vc.contains("H.264") || vc.contains("AVC") || vc.contains("X264")) {
+        return Some("⚠️ reesc. probable");
+    }
+    None
 }
 
 /// Flag emojis for the stream audio (same spirit as AIOStreams `stream.languageEmojis`).

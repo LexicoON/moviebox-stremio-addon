@@ -66,6 +66,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/{secret}/manifest.json", get(get_manifest))
         .route("/{secret}/stream/{media_type}/{id}", get(get_streams))
+        .route("/{secret}/meta/{media_type}/{id}", get(get_meta))
         .route("/{secret}/subtitles/{media_type}/{id}", get(get_subtitles))
         .route(
             "/{secret}/subtitles/{media_type}/{id}/{extra}",
@@ -140,7 +141,7 @@ async fn get_manifest(
         name: "MovieBox Private Debrid".to_string(),
         description: "⚡ The Fastest English-First Addon | Sub-Second Lookups | Netflix Auto-Failover (bingeGroup) | God-Tier Anime & Movie Matrix | Auto-Healing Domains"
             .to_string(),
-        resources: vec!["stream".to_string(), "subtitles".to_string()],
+        resources: vec!["stream".to_string(), "subtitles".to_string(), "meta".to_string()],
         types: vec!["movie".to_string(), "series".to_string()],
         id_prefixes: vec!["tt".to_string()],
         catalogs: vec![],
@@ -155,6 +156,46 @@ async fn get_manifest(
         Json(manifest),
     )
         .into_response())
+}
+
+/// Metadata fallback: proxies Cinemeta `meta` (IMDb ids only) with a 6h kv cache so Nuvio still
+/// has title/episode metadata for anime & other titles even if its usual meta addon fails.
+async fn get_meta(
+    State(state): State<Arc<AppState>>,
+    Path((secret, media_type, raw_id)): Path<(String, String, String)>,
+) -> Result<Response, StatusCode> {
+    verify_secret_path(&secret, &state)?;
+    let id = raw_id.trim_end_matches(".json").to_string();
+    if !id.starts_with("tt") || (media_type != "movie" && media_type != "series") {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let key = format!("meta:{media_type}:{id}");
+    if let Some(raw) = state.cache.get_kv(&key) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return Ok(Json(v).into_response());
+        }
+    }
+    let url = format!("https://v3-cinemeta.strem.io/meta/{media_type}/{id}.json");
+    if let Ok(r) = state
+        .hub
+        .api_client
+        .get(&url)
+        .header("User-Agent", crate::providers::latam::http::BROWSER_UA)
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            if let Ok(text) = r.text().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if v.get("meta").is_some() {
+                        state.cache.put_kv(&key, &text, 6 * 3600);
+                        return Ok(Json(v).into_response());
+                    }
+                }
+            }
+        }
+    }
+    Ok((StatusCode::NOT_FOUND, Json(serde_json::json!({ "meta": null }))).into_response())
 }
 
 async fn get_streams(

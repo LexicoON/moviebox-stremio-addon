@@ -254,7 +254,9 @@ impl VidoraClient {
                 is_hls,
                 is_torrent: false,
                 cdn_rank: 94,
-                known_size: None, extra_headers: Vec::new(), });
+                known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            });
         }
         if out.is_empty() {
             if let Some(err) = last_err {
@@ -330,7 +332,9 @@ impl VidoraClient {
             is_hls: true,
             is_torrent: false,
             cdn_rank: 96,
-            known_size: None, extra_headers: Vec::new(), }])
+            known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            }])
     }
 
     /// Fail-closed HLS preflight check: rejects non-200 HTTP responses (e.g. Cloudflare 429 / 1027),

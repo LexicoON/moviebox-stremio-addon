@@ -265,7 +265,9 @@ impl KariUpstreamClient {
                                 is_hls,
                                 is_torrent: false,
                                 cdn_rank: if is_en { 98 } else { 90 },
-                                known_size: None, extra_headers: Vec::new(), });
+                                known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            });
                         }
                     }
 
@@ -508,7 +510,9 @@ impl KariUpstreamClient {
                     is_hls,
                     is_torrent: false,
                     cdn_rank: if audio_label == "English" { 97 } else { 88 },
-                    known_size: None, extra_headers: Vec::new(), });
+                    known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            });
             }
         }
 

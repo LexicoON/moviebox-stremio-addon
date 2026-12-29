@@ -1846,7 +1846,7 @@ pub fn pin_hls_highest_variant(playlist: &str) -> String {
         return playlist.to_string();
     }
     let lines: Vec<&str> = playlist.lines().collect();
-    let mut variants: Vec<(usize, usize, u64, u64)> = Vec::new(); // (inf_idx, uri_idx, bandwidth, height)
+    let mut variants: Vec<(usize, usize, u64, u64, u8)> = Vec::new(); // (inf_idx, uri_idx, bandwidth, height, hdr_score)
     let mut i = 0;
     while i < lines.len() {
         let trimmed = lines[i].trim_start();
@@ -1869,7 +1869,17 @@ pub fn pin_hls_highest_variant(playlist: &str) -> String {
                             .unwrap_or(0)
                     })
                     .unwrap_or(0);
-                variants.push((i, j, bw, height));
+                let up = trimmed.to_ascii_uppercase();
+                let hdr_score: u8 = if up.contains("DVH1") || up.contains("DVH5") || up.contains("DVHE") || up.contains("DVAV") || up.contains("DOLBY") {
+                    4
+                } else if up.contains("HDR10+") {
+                    3
+                } else if let Some(pos) = up.find("VIDEO-RANGE=") {
+                    if up[pos + "VIDEO-RANGE=".len()..].starts_with("PQ") { 2 } else if up[pos + "VIDEO-RANGE=".len()..].starts_with("HLG") { 1 } else { 0 }
+                } else {
+                    0
+                };
+                variants.push((i, j, bw, height, hdr_score));
                 i = j + 1;
                 continue;
             }
@@ -1882,19 +1892,19 @@ pub fn pin_hls_highest_variant(playlist: &str) -> String {
     let best_idx = variants
         .iter()
         .enumerate()
-        .max_by_key(|(_, (_, _, bw, h))| (*h, *bw))
+        .max_by_key(|(_, (_, _, bw, h, hdr))| (*h, *hdr, *bw))
         .map(|(idx, _)| idx)
         .unwrap_or(0);
-    let (best_inf, best_uri, _, _) = variants[best_idx];
+    let (best_inf, best_uri, _, _, _) = variants[best_idx];
 
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
     for (n, line) in lines.iter().enumerate() {
-        let in_variant_uri = variants.iter().any(|(inf, uri, _, _)| n == *uri && *inf != best_inf);
+        let in_variant_uri = variants.iter().any(|(inf, uri, _, _, _)| n == *uri && *inf != best_inf);
         if n == best_uri || n == best_inf {
             out.push(line);
         } else if in_variant_uri {
             continue;
-        } else if variants.iter().any(|(inf, _, _, _)| n == *inf) {
+        } else if variants.iter().any(|(inf, _, _, _, _)| n == *inf) {
             continue;
         } else {
             out.push(line);

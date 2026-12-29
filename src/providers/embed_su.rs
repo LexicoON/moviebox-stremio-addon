@@ -174,7 +174,9 @@ impl EmbedSuClient {
             is_hls,
             is_torrent: false,
             cdn_rank: 92,
-            known_size: None, extra_headers: Vec::new(), };
+            known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            };
 
         let subs = payload
             .subtitles
@@ -288,7 +290,9 @@ impl EmbedSuClient {
             is_hls: true,
             is_torrent: false,
             cdn_rank: 88,
-            known_size: None, extra_headers: Vec::new(), };
+            known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            };
 
         let mut subs = Vec::new();
         if let Some(hash) = extract_rcp_hash(&rcp_url) {

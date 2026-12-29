@@ -200,5 +200,6 @@ pub fn resolved_from_direct(
         cdn_rank,
         known_size: None,
         extra_headers,
+        visual_tags: Vec::new(),
     }
 }

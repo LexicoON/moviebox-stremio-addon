@@ -351,7 +351,9 @@ impl ConsumetClient {
                 is_hls,
                 is_torrent: false,
                 cdn_rank: if is_dub { 99 } else { 94 },
-                known_size: None, extra_headers: Vec::new(), });
+                known_size: None, extra_headers: Vec::new(),
+                visual_tags: Vec::new(),
+            });
         }
 
         for sub in resp.subtitles {

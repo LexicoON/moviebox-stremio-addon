@@ -297,7 +297,8 @@ fn stream_from_download(dl: &Download, torrent_name_hint: Option<&str>) -> Optio
         cdn_rank: 70,
         known_size: file_size,
         extra_headers: Vec::new(),
-    })
+                visual_tags: Vec::new(),
+            })
 }
 
 async fn search_posts(client: &reqwest::Client, query: &str) -> Vec<Post> {

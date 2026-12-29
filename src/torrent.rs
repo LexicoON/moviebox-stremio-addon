@@ -44,7 +44,7 @@ use tracing::{debug, info, warn};
 /// How long we wait for magnet metadata (peers + trackers) before answering 504.
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interval of the background cleanup task.
-pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
+pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "avi", "ts", "webm", "mov", "m4v"];
 
@@ -355,6 +355,10 @@ pub struct TorrentManager {
     /// Preflighted torrents kept managed (metadata resolved, zero files selected) keyed by info-hash
     /// with their insert timestamp, so clicking play reuses them and skips the metadata wait.
     kept_preflights: DashMap<String, u64>,
+    /// Last time (unix) a client actually read bytes of each torrent stream (active playback guard).
+    play_activity: Arc<DashMap<String, u64>>,
+    /// Idle TTL (seconds) for torrents that are not being streamed.
+    idle_cleanup_secs: u64,
     session: OnceCell<Arc<Session>>,
 }
 
@@ -374,6 +378,8 @@ impl TorrentManager {
             warm_tasks: DashMap::new(),
             proxy: config.torrent_proxy.clone(),
             kept_preflights: DashMap::new(),
+            play_activity: Arc::new(DashMap::new()),
+            idle_cleanup_secs: config.torrent_idle_cleanup_mins.saturating_mul(60),
             session: OnceCell::new(),
         }
     }
@@ -617,6 +623,7 @@ impl TorrentManager {
         };
         self.touch(&key);
         self.kept_preflights.remove(&key);
+        self.play_activity.insert(key.clone(), now_unix_secs());
 
         match tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized()).await {
             Err(_) => {
@@ -777,6 +784,8 @@ impl TorrentManager {
         let tracked = TrackingReader {
             inner: limited,
             pos: Arc::clone(&player_pos),
+            key: key.clone(),
+            activity: Arc::clone(&self.play_activity),
         };
         let tail = ReaderStream::with_capacity(tracked, 64 * 1024);
         let body = Body::from_stream(
@@ -795,13 +804,25 @@ impl TorrentManager {
         };
         self.expire_kept_preflights(&session).await;
         let now = now_unix_secs();
+        // Forget activity marks older than an hour so the map stays tiny.
+        self.play_activity.retain(|_, ts| now.saturating_sub(*ts) < 3600);
         let entries: Vec<CleanupCandidate> = session.with_torrents(|iter| {
             iter.map(|(_id, handle)| {
                 let key = handle.info_hash().as_string().to_ascii_lowercase();
-                let last_access = self.last_access.get(&key).map(|v| *v).unwrap_or_else(|| {
-                    self.last_access.insert(key.clone(), now);
+                let streaming = self
+                    .play_activity
+                    .get(&key)
+                    .map(|ts| now.saturating_sub(*ts) < 900)
+                    .unwrap_or(false);
+                let last_access = if streaming {
+                    // Being watched right now: never age-evict it while bytes are flowing.
                     now
-                });
+                } else {
+                    self.last_access.get(&key).map(|v| *v).unwrap_or_else(|| {
+                        self.last_access.insert(key.clone(), now);
+                        now
+                    })
+                };
                 CleanupCandidate {
                     key,
                     size_bytes: torrent_footprint_bytes(handle),
@@ -811,7 +832,8 @@ impl TorrentManager {
             .collect()
         });
         let total_before: u64 = entries.iter().map(|c| c.size_bytes).sum();
-        let evict = plan_cleanup(&entries, now, self.max_age_secs, self.max_cache_bytes);
+        let effective_age = self.max_age_secs.min(self.idle_cleanup_secs);
+        let evict = plan_cleanup(&entries, now, effective_age, self.max_cache_bytes);
         let mut removed = 0usize;
         for key in evict {
             let Ok(hash) = librqbit::dht::Id20::from_str(&key) else {
@@ -889,6 +911,8 @@ impl TorrentManager {
 struct TrackingReader<R> {
     inner: R,
     pos: Arc<AtomicU64>,
+    key: String,
+    activity: Arc<DashMap<String, u64>>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for TrackingReader<R> {
@@ -903,6 +927,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for TrackingReader<R> {
             let n = buf.filled().len().saturating_sub(before);
             if n > 0 {
                 self.pos.fetch_add(n as u64, Ordering::Relaxed);
+                let now = now_unix_secs();
+                if let Some(mut ts) = self.activity.get_mut(&self.key) {
+                    *ts = now;
+                } else {
+                    self.activity.insert(self.key.clone(), now);
+                }
             }
         }
         res
@@ -1282,6 +1312,8 @@ mod tests {
         let mut tr = TrackingReader {
             inner: r,
             pos: Arc::clone(&pos),
+            key: "k".to_string(),
+            activity: Arc::new(DashMap::new()),
         };
         let mut out = Vec::new();
         tr.read_to_end(&mut out).await.unwrap();
