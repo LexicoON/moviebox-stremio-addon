@@ -515,7 +515,7 @@ async fn test_stremio_manifest_auth_caching_prewarm_and_cors() {
     let stream_json: Value = serde_json::from_slice(&stream_bytes).unwrap();
     let streams = stream_json["streams"].as_array().unwrap();
     assert_eq!(streams.len(), 1);
-    assert!(streams[0]["description"].as_str().unwrap().contains("Original"));
+    assert!(streams[0]["description"].as_str().unwrap().contains("🇺🇸"));
     assert!(streams[0]["description"].is_string());
     assert!(!streams[0].as_object().unwrap().contains_key("title"));
     assert!(streams[0]["url"].as_str().unwrap().contains("/play/"));
@@ -1432,7 +1432,7 @@ async fn test_early_exit_ram_bypass_and_hls_origin_referer_proxy() {
     let json: Value = serde_json::from_slice(&body).unwrap();
     let streams = json["streams"].as_array().unwrap();
     assert!(!streams.is_empty());
-    assert!(streams[0]["description"].as_str().unwrap().contains("English"));
+    assert!(streams[0]["description"].as_str().unwrap().contains("🇺🇸"));
     assert_eq!(
         streams[0]["behaviorHints"]["bingeGroup"],
         "moviebox-addon|movie|tt1375666"
@@ -2691,7 +2691,7 @@ fn test_canonical_audio_labels_and_aio_filename_hint() {
     );
     let fname = ep.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
     assert_eq!(fname, "Supernatural.S01E19.1080p.HEVC.Latino-MB.mkv");
-    assert!(ep.description.contains("Latino"), "badge should show Latino: {}", ep.description);
+    assert!(ep.description.contains("🇲🇽"), "badge should show mexican flag: {}", ep.description);
 
     // Movie: year + resolution + Spanish sub
     let mv = format_stremio_stream_for_content(
@@ -2738,7 +2738,7 @@ fn test_canonical_audio_labels_and_aio_filename_hint() {
     );
     let lf = legacy.behavior_hints.as_ref().unwrap().filename.clone().unwrap();
     assert_eq!(lf, "Supernatural.S01E19.360p.h264.Latino-MB.mp4");
-    assert!(legacy.description.contains("Latino"), "legacy esla dub badge: {}", legacy.description);
+    assert!(legacy.description.contains("🇲🇽"), "legacy esla dub badge: {}", legacy.description);
 
     // Without a title hint it must fall back to the provider filename / none
     let no_hint = format_stremio_stream_for_content(

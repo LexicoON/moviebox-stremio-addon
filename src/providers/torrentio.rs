@@ -149,6 +149,10 @@ pub fn stream_from_json(item: &Value) -> Option<(u32, ResolvedStream)> {
     let lower = hay.to_ascii_lowercase();
     let height = detect_height(&lower).unwrap_or(0);
     let seeders = parse_seeders(title).or_else(|| parse_seeders(name)).unwrap_or(0);
+    if seeders == 0 {
+        // Torrentio lists dead swarms too; don't offer them (would just hang then 504).
+        return None;
+    }
     let size = video_size.or_else(|| parse_size(title)).or_else(|| parse_size(name));
 
     let ext = filename

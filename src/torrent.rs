@@ -42,7 +42,7 @@ use tokio_util::io::ReaderStream;
 use tracing::{debug, info, warn};
 
 /// How long we wait for magnet metadata (peers + trackers) before answering 504.
-pub const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interval of the background cleanup task.
 pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -628,7 +628,7 @@ impl TorrentManager {
         let mut limited = stream.take(content_len);
         // Stall guard: without peers librqbit waits forever for the first piece; fail fast with
         // 504 (35 s) instead of leaving the player spinning on an empty 206 response.
-        const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(35);
+        const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
         let mut first = vec![0u8; 64 * 1024];
         let first_n = match tokio::time::timeout(FIRST_CHUNK_TIMEOUT, limited.read(&mut first)).await {
             Ok(Ok(n)) => n,
@@ -637,7 +637,7 @@ impl TorrentManager {
                 return torrent_error(StatusCode::BAD_GATEWAY, "Torrent stream read error");
             }
             Err(_) => {
-                warn!("Torrent stream stalled (no peers/data in 35s) for {key}");
+                warn!("Torrent stream stalled (no peers/data in 12s) for {key}");
                 return torrent_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "Torrent has no available peers right now",
@@ -845,7 +845,7 @@ async fn warm_ahead_loop(
         }
         let horizon = std::cmp::min(total, player.saturating_add(readahead));
         if pos >= horizon {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
         let want = std::cmp::min(buf.len() as u64, horizon - pos) as usize;

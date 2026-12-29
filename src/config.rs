@@ -636,7 +636,7 @@ impl AppConfig {
             .unwrap_or_else(|| sqlite_path_parent_torrents(&sqlite_path));
         let torrent_readahead_mb = parse_env_u64("TORRENT_READAHEAD_MB")?
             .or(file_cfg.torrent_readahead_mb)
-            .unwrap_or(48)
+            .unwrap_or(64)
             .clamp(0, 512);
         let enable_torrentio = parse_env_bool("ENABLE_TORRENTIO")?
             .or(file_cfg.enable_torrentio)
@@ -806,7 +806,7 @@ impl AppConfig {
             torrent_cache_gb: 12.0,
             torrent_max_age_hours: 48,
             torrent_data_dir,
-            torrent_readahead_mb: 48,
+            torrent_readahead_mb: 64,
             enable_torrentio: false,
             torrent_proxy: None,
         }

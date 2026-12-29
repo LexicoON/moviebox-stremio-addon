@@ -610,8 +610,9 @@ fn format_stremio_stream_inner(
         .clone()
         .unwrap_or_else(|| format!("{} ({})", stream.format, stream.codec));
     let description = format!(
-        "🎬 {aio_res} • {}{size_part}{webos_ok}\n🌍 {audio_badge}\n⚡ {title_line}\n🏷️ {provider_badge}",
-        stream.codec
+        "🎬 {aio_res} • {}{size_part}{webos_ok}\n🌍 {}\n⚡ {title_line}\n🏷️ {provider_badge}",
+        stream.codec,
+        language_emojis(stream)
     );
 
     let binge_group = explicit_binge_group.unwrap_or_else(|| {
@@ -640,6 +641,34 @@ fn format_stremio_stream_inner(
             not_web_ready: if is_web_ready { None } else { Some(true) },
         }),
     }
+}
+
+/// Flag emojis for the stream audio (same spirit as AIOStreams `stream.languageEmojis`).
+fn language_emojis(stream: &ResolvedStream) -> String {
+    let mut out = String::new();
+    if is_latino_stream(stream) {
+        out.push_str("🇲🇽");
+    } else {
+        match classify_audio_tier(stream) {
+            AudioTier::English | AudioTier::Original => out.push_str("🇺🇸"),
+            AudioTier::Unknown | AudioTier::BannedRegional => {
+                let l = stream.audio_language.to_ascii_lowercase();
+                if l.contains("spanish") || l.contains("castellano") || l.contains("español") || l.contains("espanol") {
+                    out.push_str("🇪🇸");
+                } else if l.contains("latino") || l.contains("latam") {
+                    out.push_str("🇲🇽");
+                } else if l.contains("japanese") {
+                    out.push_str("🇯🇵");
+                } else {
+                    out.push_str("🌐");
+                }
+            }
+        }
+    }
+    if is_latino_stream(stream) && stream.is_dual_audio && !out.contains("🇺🇸") {
+        out.push_str("🇺🇸");
+    }
+    out
 }
 
 fn format_size_human(bytes: u64) -> String {
