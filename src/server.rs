@@ -464,6 +464,11 @@ async fn player_event_handler(
     let dur_ms = params.get("duration").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0).max(0.0) as u64;
     let now = crate::security::now_unix_secs();
     state.watch.on_player(&media_type, &id, &action, cur_ms, dur_ms, now);
+    // Torrent pre-fetch around the position Nuvio reports on pause/seek: resuming or small jumps
+    // then start from local disk instead of waiting on peers.
+    if dur_ms > 0 && cur_ms > 0 && matches!(action.as_str(), "pause" | "start") {
+        state.proxy.prefetch_torrent_at(&id, cur_ms, dur_ms);
+    }
     // Prewarm the next episode once playback passes 80%.
     if media_type == "series"
         && dur_ms > 0

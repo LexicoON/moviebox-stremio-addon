@@ -524,6 +524,37 @@ pub fn format_stremio_stream_for_content(
     format_stremio_stream_inner(stream, proxy_play_url, cache_hit, Some(binge), hint)
 }
 
+fn hdr_tags_from(is_torrent: bool, filename: &str, visual_tags: &[String]) -> Vec<String> {
+    let mut tags = visual_tags.to_vec();
+    if !is_torrent {
+        return tags;
+    }
+    let hay = filename
+        .to_ascii_uppercase()
+        .replace(['.', '_', '-', '[', ']', '(', ')'], " ");
+    let mut add = |t: &str| {
+        if !tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            tags.push(t.to_string());
+        }
+    };
+    if hay.contains("HDR10+") || hay.contains("HDR10PLUS") {
+        add("HDR10+");
+    } else if hay.contains("HDR10") {
+        add("HDR10");
+    } else if hay.contains("HDR") {
+        add("HDR");
+    }
+    if hay.contains("DOLBY VISION") || hay.contains("DOVI") || hay.contains(" DV ") || hay.starts_with("DV ") {
+        add("DV");
+    }
+    tags
+}
+
+fn torrent_hdr_tags(stream: &ResolvedStream) -> Vec<String> {
+    hdr_tags_from(stream.is_torrent, stream.filename.as_deref().unwrap_or(""), &stream.visual_tags)
+}
+
+
 fn format_stremio_stream_inner(
     stream: &ResolvedStream,
     proxy_play_url: String,
@@ -626,10 +657,11 @@ fn format_stremio_stream_inner(
         .filename
         .clone()
         .unwrap_or_else(|| format!("{} ({})", stream.format, stream.codec));
-    let hdr_part = if stream.visual_tags.is_empty() {
+    let hdr_tags = torrent_hdr_tags(stream);
+    let hdr_part = if hdr_tags.is_empty() {
         String::new()
     } else {
-        format!(" • {}", stream.visual_tags.join(" • "))
+        format!(" • {}", hdr_tags.join(" • "))
     };
     let mark_part = upscale_mark(stream)
         .map(|m| format!(" • {m}"))
@@ -727,5 +759,22 @@ fn format_size_human(bytes: u64) -> String {
         format!("{:.2} GB", b / GIB)
     } else {
         format!("{:.0} MB", b / MIB)
+    }
+}
+
+
+#[cfg(test)]
+mod torrent_tag_tests {
+    use super::*;
+
+    #[test]
+    fn torrent_hdr_tags_detects_hdr10plus_and_dv() {
+        let tags = hdr_tags_from(true, "El Drama (2026) [4k 2160p HDR10+ DV][Esp]", &[]);
+        assert!(tags.iter().any(|x| x == "HDR10+"));
+        assert!(tags.iter().any(|x| x == "DV"));
+        let sdr = hdr_tags_from(true, "El Drama (2026) [4k 2160p SDR][Esp]", &[]);
+        assert!(sdr.is_empty());
+        let http = hdr_tags_from(false, "something HDR10+", &["HDR10".to_string()]);
+        assert_eq!(http, vec!["HDR10".to_string()]);
     }
 }

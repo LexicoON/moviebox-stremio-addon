@@ -337,6 +337,23 @@ fn torrent_error(status: StatusCode, msg: &str) -> Response {
         .unwrap()
 }
 
+/// Cached torrents per media item (movie id or episode id). When the user plays a DIFFERENT source
+/// for the same item, the previous one is marked superseded and removed only after the new source
+/// has actually been streaming for a grace period (never abruptly).
+#[derive(Clone, Debug, Default)]
+struct MediaEntry {
+    current_hash: String,
+    current_since: u64,
+    file_index: usize,
+    total_bytes: u64,
+    superseded: Vec<String>,
+}
+
+/// Minutes-seconds after which a superseded duplicate is removed (new source must still be active).
+const SUPERSEDE_GRACE_SECS: u64 = 600;
+/// How many bytes ahead we pre-download around the position reported by Nuvio when pausing/seeking.
+const PAUSE_PREFETCH_BYTES: u64 = 96 * 1024 * 1024;
+
 pub struct TorrentManager {
     enabled: bool,
     data_dir: PathBuf,
@@ -359,7 +376,27 @@ pub struct TorrentManager {
     play_activity: Arc<DashMap<String, u64>>,
     /// Idle TTL (seconds) for torrents that are not being streamed.
     idle_cleanup_secs: u64,
+    /// media key -> active torrent + superseded duplicates (smart de-duplication).
+    media_cache: DashMap<String, MediaEntry>,
+    /// Cancel flags for pause/seek prefetch tasks keyed by media key.
+    prefetch_tasks: DashMap<String, Arc<AtomicBool>>,
     session: OnceCell<Arc<Session>>,
+}
+
+/// Media key identifying the content item for cache de-duplication: movie imdb id, or
+/// `imdb:season:episode` for series episodes.
+fn content_key_for(target: &RegisteredTarget) -> Option<String> {
+    let base = target.media_key.as_deref()?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    if base.contains(':') {
+        return Some(base.to_string());
+    }
+    match (target.season, target.episode) {
+        (Some(s), Some(e)) => Some(format!("{base}:{s}:{e}")),
+        _ => Some(base.to_string()),
+    }
 }
 
 impl TorrentManager {
@@ -380,6 +417,8 @@ impl TorrentManager {
             kept_preflights: DashMap::new(),
             play_activity: Arc::new(DashMap::new()),
             idle_cleanup_secs: config.torrent_idle_cleanup_mins.saturating_mul(60),
+            media_cache: DashMap::new(),
+            prefetch_tasks: DashMap::new(),
             session: OnceCell::new(),
         }
     }
@@ -551,6 +590,58 @@ impl TorrentManager {
     }
 
     /// Handles `/play/<token>` for a registered torrent target (magnet in `upstream_url`).
+    /// Registers that `hash` is now streaming `media_key`; any previously used torrent for the
+    /// same item becomes a "superseded" candidate for deferred removal (see cleanup_now).
+    fn note_play(&self, hash: &str, media_key: Option<&str>, file_index: usize, total: u64) {
+        let Some(mk) = media_key else { return };
+        let now = now_unix_secs();
+        let mut e = self.media_cache.entry(mk.to_string()).or_default();
+        e.file_index = file_index;
+        e.total_bytes = total;
+        if e.current_hash.is_empty() {
+            e.current_hash = hash.to_string();
+            e.current_since = now;
+            return;
+        }
+        if e.current_hash != hash {
+            let old = std::mem::take(&mut e.current_hash);
+            if !old.is_empty() {
+                e.superseded.retain(|h| h != &old && h.as_str() != hash);
+                e.superseded.push(old);
+            }
+            e.superseded.retain(|h| h.as_str() != hash);
+            e.current_hash = hash.to_string();
+            e.current_since = now;
+        } else {
+            e.superseded.retain(|h| h != hash);
+        }
+    }
+
+    /// Pre-downloads a window around the playback position reported by Nuvio player events
+    /// (pause / seek) so resuming or small jumps starts instantly. Fire-and-forget.
+    pub fn prefetch_at(self: &Arc<Self>, media_key: &str, pos_ms: u64, dur_ms: u64) {
+        if !self.enabled || pos_ms == 0 || dur_ms == 0 {
+            return;
+        }
+        let Some(session) = self.session.get().cloned() else { return };
+        let Some(entry) = self.media_cache.get(media_key).map(|e| (*e).clone()) else { return };
+        if entry.current_hash.is_empty() || entry.total_bytes == 0 {
+            return;
+        }
+        let Ok(hash) = librqbit::dht::Id20::from_str(&entry.current_hash) else { return };
+        let Some(handle) = session.get(TorrentIdOrHash::Hash(hash)) else { return };
+        let offset = ((entry.total_bytes as u128 * pos_ms as u128) / dur_ms as u128) as u64;
+        let total = entry.total_bytes;
+        let file_id = entry.file_index;
+        let tid = handle.id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self.prefetch_tasks.insert(media_key.to_string(), Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let api = Api::new(Arc::clone(&session), None);
+        tokio::spawn(prefetch_loop(api, tid, file_id, total, offset, cancel));
+    }
+
     pub async fn handle_play(
         &self,
         method: Method,
@@ -742,8 +833,8 @@ impl TorrentManager {
         );
         let mut limited = stream.take(content_len);
         // Stall guard: without peers librqbit waits forever for the first piece; fail fast with
-        // 504 (35 s) instead of leaving the player spinning on an empty 206 response.
-        const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(16);
+        // 504 instead of leaving the player spinning on an empty 206 response.
+        const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(24);
         let mut first = vec![0u8; 64 * 1024];
         let first_n = match tokio::time::timeout(FIRST_CHUNK_TIMEOUT, limited.read(&mut first)).await {
             Ok(Ok(n)) => n,
@@ -752,13 +843,19 @@ impl TorrentManager {
                 return torrent_error(StatusCode::BAD_GATEWAY, "Torrent stream read error");
             }
             Err(_) => {
-                warn!("Torrent stream stalled (no peers/data in 16s) for {key}");
+                warn!("Torrent stream stalled (no peers/data in 24s) for {key}");
                 return torrent_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "Torrent has no available peers right now",
                 );
             }
         };
+        // Smart duplicate handling: remember this torrent as the current source for the media
+        // item; a previously played source becomes superseded (removed later by cleanup, never
+        // abruptly while the new one is still buffering).
+        if let Some(ck) = content_key_for(target) {
+            self.note_play(&key, Some(&ck), selected.index, total);
+        }
         // Read-ahead pump: keeps `TORRENT_READAHEAD_MB` downloaded ahead of the byte offset the
         // HTTP response has delivered (even while the player pauses/buffers), so playback does
         // not sit right at the download edge on high-bitrate files.
@@ -857,6 +954,75 @@ impl TorrentManager {
                 Err(e) => warn!(torrent = %key, "Torrent cleanup delete failed: {e}"),
             }
         }
+        // Smart de-duplication: after the new source has been streaming for the grace period,
+        // delete the superseded (previous) torrents of the same media item.
+        let media_keys: Vec<String> = self.media_cache.iter().map(|e| e.key().clone()).collect();
+        for mk in media_keys {
+            let (current_hash, current_since, superseded) = match self.media_cache.get(&mk) {
+                Some(e) => (e.current_hash.clone(), e.current_since, e.superseded.clone()),
+                None => continue,
+            };
+            let hash_alive = |h: &str| -> bool {
+                librqbit::dht::Id20::from_str(h)
+                    .ok()
+                    .and_then(|id| session.get(TorrentIdOrHash::Hash(id)))
+                    .is_some()
+            };
+            let current_alive = !current_hash.is_empty() && hash_alive(&current_hash);
+            if !current_alive {
+                // Current source is gone (evicted/failed): promote the newest superseded one back.
+                let mut live: Vec<String> = superseded.into_iter().filter(|h| hash_alive(h)).collect();
+                if let Some(prev) = live.pop() {
+                    if let Some(mut e) = self.media_cache.get_mut(&mk) {
+                        e.current_hash = prev;
+                        e.current_since = now;
+                        e.superseded = live;
+                    }
+                } else {
+                    self.media_cache.remove(&mk);
+                }
+                continue;
+            }
+            let current_active = self
+                .play_activity
+                .get(&current_hash)
+                .map(|ts| now.saturating_sub(*ts) <= 900)
+                .unwrap_or(false);
+            let mut to_evict: Vec<String> = Vec::new();
+            if current_active && now.saturating_sub(current_since) >= SUPERSEDE_GRACE_SECS {
+                to_evict = superseded.into_iter().filter(|h| hash_alive(h)).collect();
+                if !to_evict.is_empty() {
+                    if let Some(mut e) = self.media_cache.get_mut(&mk) {
+                        e.superseded.clear();
+                    }
+                }
+            } else {
+                let cur = current_hash.clone();
+                let live: Vec<String> = superseded
+                    .into_iter()
+                    .filter(|h| hash_alive(h) && h != &cur)
+                    .collect();
+                if let Some(mut e) = self.media_cache.get_mut(&mk) {
+                    if e.current_hash == cur {
+                        e.superseded = live;
+                    }
+                }
+            }
+            for old in to_evict {
+                if let Ok(hash) = librqbit::dht::Id20::from_str(&old) {
+                    if session.delete(TorrentIdOrHash::Hash(hash), true).await.is_ok() {
+                        removed += 1;
+                        self.last_access.remove(&old);
+                        self.play_activity.remove(&old);
+                        info!(
+                            torrent = %old,
+                            media = %mk,
+                            "Superseded torrent removed after the new source streamed successfully"
+                        );
+                    }
+                }
+            }
+        }
         self.cleanup_runs.fetch_add(1, Ordering::Relaxed);
         self.cleanup_evicted
             .fetch_add(removed as u64, Ordering::Relaxed);
@@ -903,6 +1069,12 @@ impl TorrentManager {
             "maxAgeHours": self.max_age_secs / 3600,
             "cleanupRuns": self.cleanup_runs.load(Ordering::Relaxed),
             "cleanupEvicted": self.cleanup_evicted.load(Ordering::Relaxed),
+            "trackedMedia": self.media_cache.len(),
+            "pendingSuperseded": self
+                .media_cache
+                .iter()
+                .map(|e| e.superseded.len())
+                .sum::<usize>(),
         })
     }
 }
@@ -936,6 +1108,43 @@ impl<R: AsyncRead + Unpin> AsyncRead for TrackingReader<R> {
             }
         }
         res
+    }
+}
+
+/// Background prefetch of a window around the position reported by Nuvio (pause/seek).
+async fn prefetch_loop(
+    api: Api,
+    torrent_id: usize,
+    file_id: usize,
+    total: u64,
+    start: u64,
+    cancel: Arc<AtomicBool>,
+) {
+    if total == 0 || start >= total {
+        return;
+    }
+    let end = std::cmp::min(total, start.saturating_add(PAUSE_PREFETCH_BYTES));
+    let mut stream = match api.api_stream(TorrentIdOrHash::Id(torrent_id), file_id).await {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if stream.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return;
+    }
+    let mut pos = start;
+    let mut buf = vec![0u8; 512 * 1024];
+    debug!("prefetch around {:.1}MB ({}MB window)", start as f64 / 1e6, (end - start) / (1024 * 1024));
+    while pos < end {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let want = std::cmp::min(buf.len() as u64, end - pos) as usize;
+        match tokio::time::timeout(Duration::from_secs(20), stream.read(&mut buf[..want])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => pos += n as u64,
+            Ok(Err(_)) => break,
+            Err(_) => tokio::time::sleep(Duration::from_millis(400)).await,
+        }
     }
 }
 
@@ -1241,6 +1450,22 @@ mod tests {
             known_size: None,
             extra_headers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn content_key_for_movie_and_episode() {
+        let mut t = test_target("magnet:?xt=urn:btih:abc", "video/mp4");
+        t.media_key = Some("tt33071426".into());
+        t.season = None;
+        t.episode = None;
+        assert_eq!(content_key_for(&t).as_deref(), Some("tt33071426"));
+        t.season = Some(2);
+        t.episode = Some(5);
+        assert_eq!(content_key_for(&t).as_deref(), Some("tt33071426:2:5"));
+        t.media_key = Some("tt1:3:4".into());
+        assert_eq!(content_key_for(&t).as_deref(), Some("tt1:3:4"));
+        t.media_key = None;
+        assert_eq!(content_key_for(&t), None);
     }
 
     fn test_config() -> AppConfig {

@@ -164,6 +164,14 @@ impl ProxyManager {
         self.torrents.as_ref().map(|t| t.snapshot())
     }
 
+    /// Forwards a Nuvio player event (pause/seek) so the torrent engine can pre-download a
+    /// window around that position for an instant resume.
+    pub fn prefetch_torrent_at(&self, media_key: &str, pos_ms: u64, dur_ms: u64) {
+        if let Some(t) = self.torrents.as_ref() {
+            t.prefetch_at(media_key, pos_ms, dur_ms);
+        }
+    }
+
     pub fn hls_available_permits(&self) -> usize {
         self.hls_seg_sem.available_permits()
     }
