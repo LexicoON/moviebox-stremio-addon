@@ -63,32 +63,64 @@ async fn tmdb_get(
     path: &str,
     extra_query: &str,
 ) -> Option<Value> {
-    let mut url = format!("https://api.themoviedb.org/3{path}?language=es-MX");
+    let key = api_key.map(|k| k.trim()).filter(|k| !k.is_empty());
     let bearer = token.map(|t| t.trim()).filter(|t| !t.is_empty());
-    if bearer.is_none() {
-        let key = api_key?.trim();
-        if key.is_empty() {
-            return None;
-        }
-        url.push_str(&format!("&api_key={key}"));
-    }
-    if !extra_query.is_empty() {
-        url.push('&');
-        url.push_str(extra_query);
-    }
-    let mut req = client
-        .get(&url)
-        .header("User-Agent", crate::providers::latam::http::BROWSER_UA)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(9));
-    if let Some(t) = bearer {
-        req = req.header("Authorization", format!("Bearer {t}"));
-    }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
+    if key.is_none() && bearer.is_none() {
         return None;
     }
-    serde_json::from_str::<Value>(&resp.text().await.ok()?).ok()
+    // Try the API key first (v3), then the v4 Bearer token; whichever is valid wins.
+    for use_key in [true, false] {
+        let mut url = format!("https://api.themoviedb.org/3{path}?language=es-MX");
+        let mut req = client
+            .get(&url)
+            .header("User-Agent", crate::providers::latam::http::BROWSER_UA)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(9));
+        if use_key {
+            let Some(k) = key else { continue };
+            url.push_str(&format!("&api_key={k}"));
+            req = client
+                .get(&url)
+                .header("User-Agent", crate::providers::latam::http::BROWSER_UA)
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(9));
+        } else {
+            let Some(t) = bearer else { continue };
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        if !extra_query.is_empty() {
+            url.push('&');
+            url.push_str(extra_query);
+            if !use_key {
+                // rebuild with extra query for the bearer branch
+                req = client
+                    .get(&url)
+                    .header("User-Agent", crate::providers::latam::http::BROWSER_UA)
+                    .header("Accept", "application/json")
+                    .header("Authorization", format!("Bearer {}", bearer.unwrap_or_default()))
+                    .timeout(Duration::from_secs(9));
+            } else {
+                // api_key branch: URL changed after request build; re-create
+                let Some(k) = key else { continue };
+                req = client
+                    .get(&url)
+                    .header("User-Agent", crate::providers::latam::http::BROWSER_UA)
+                    .header("Accept", "application/json")
+                    .timeout(Duration::from_secs(9));
+                let _ = k;
+            }
+        }
+        let Ok(resp) = req.send().await else { continue };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(text) = resp.text().await {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 async fn fetch_cinemeta(client: &reqwest::Client, media_type: &str, id: &str) -> Option<Value> {

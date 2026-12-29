@@ -587,7 +587,11 @@ impl MovieBoxClient {
                 if item.subject_id.as_deref().unwrap_or("").is_empty() {
                     continue;
                 }
-                let mut score = title_similarity_score(&meta.title, title);
+                let base_score = title_similarity_score(&meta.title, title);
+                if base_score < 55 {
+                    continue;
+                }
+                let mut score = base_score;
                 let is_series = item.subject_type == Some(2);
                 if is_series == want_series {
                     score += 30;

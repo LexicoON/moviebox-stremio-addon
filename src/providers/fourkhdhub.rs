@@ -144,7 +144,13 @@ impl FourKhdHubClient {
                 .map(|el| el.text().collect::<String>())
                 .unwrap_or_default();
 
-            let mut score = title_similarity_score(&meta.title, &title);
+            let base_score = title_similarity_score(&meta.title, &title);
+            // Gate on the title alone: type/year bonuses must never promote a spin-off's parent
+            // show (e.g. "The Rookie" for "The Rookie: Feds").
+            if base_score < 55 {
+                continue;
+            }
+            let mut score = base_score;
             let is_series = href.contains("-series-");
             if is_series == want_series {
                 score += 25;
