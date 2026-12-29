@@ -352,6 +352,9 @@ pub struct TorrentManager {
     warm_tasks: DashMap<String, Arc<AtomicBool>>,
     /// SOCKS5 proxy URL for outgoing torrent traffic (peer connections, trackers, webseeds).
     proxy: Option<String>,
+    /// Preflighted torrents kept managed (metadata resolved, zero files selected) keyed by info-hash
+    /// with their insert timestamp, so clicking play reuses them and skips the metadata wait.
+    kept_preflights: DashMap<String, u64>,
     session: OnceCell<Arc<Session>>,
 }
 
@@ -370,6 +373,7 @@ impl TorrentManager {
             readahead_bytes: config.torrent_readahead_mb.saturating_mul(1024 * 1024),
             warm_tasks: DashMap::new(),
             proxy: config.torrent_proxy.clone(),
+            kept_preflights: DashMap::new(),
             session: OnceCell::new(),
         }
     }
@@ -381,7 +385,7 @@ impl TorrentManager {
     /// Fast swarm reachability probe used by the "smart provider" filter: adds the magnet with
     /// **zero files selected** (metadata only, nothing is downloaded), waits for metadata up to
     /// `timeout` and removes the torrent again. `true` means real peers answered.
-    pub async fn preflight_magnet(&self, raw_magnet: &str, timeout: Duration) -> bool {
+    pub async fn preflight_magnet(&self, raw_magnet: &str, timeout: Duration, keep: bool) -> bool {
         if !self.enabled {
             return false;
         }
@@ -424,16 +428,60 @@ impl TorrentManager {
             librqbit::AddTorrentResponse::ListOnly(_) => true,
             librqbit::AddTorrentResponse::Added(_, handle) => {
                 let id = handle.id();
-                // Metadata is already resolved when add_torrent returns; wait briefly for init,
-                // then drop the torrent so nothing is kept.
+                // Metadata is already resolved when add_torrent returns; wait briefly for init.
                 let _ = tokio::time::timeout(
                     Duration::from_millis(800),
                     handle.wait_until_initialized(),
                 )
                 .await;
-                let _ = session.delete(TorrentIdOrHash::Id(id), true).await;
+                if keep {
+                    // Keep it managed (zero files selected => nothing downloaded) so when the user
+                    // clicks play the handler reuses this torrent and skips the metadata wait.
+                    self.kept_preflights.insert(key.clone(), now_unix_secs());
+                    self.evict_extra_kept(&session, 24).await;
+                } else {
+                    let _ = session.delete(TorrentIdOrHash::Id(id), true).await;
+                }
                 true
             }
+        }
+    }
+
+    async fn drop_kept_torrent(session: &Arc<Session>, key: &str) {
+        if let Ok(hash) = librqbit::dht::Id20::from_str(key) {
+            let _ = session.delete(TorrentIdOrHash::Hash(hash), true).await;
+        }
+    }
+
+    async fn evict_extra_kept(&self, session: &Arc<Session>, max_kept: usize) {
+        if self.kept_preflights.len() <= max_kept {
+            return;
+        }
+        let mut entries: Vec<(String, u64)> = self
+            .kept_preflights
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
+        entries.sort_by_key(|(_, ts)| *ts);
+        let excess = self.kept_preflights.len() - max_kept;
+        for (key, _) in entries.into_iter().take(excess) {
+            self.kept_preflights.remove(&key);
+            Self::drop_kept_torrent(session, &key).await;
+        }
+    }
+
+    async fn expire_kept_preflights(&self, session: &Arc<Session>) {
+        const KEPT_TTL_SECS: u64 = 1800;
+        let now = now_unix_secs();
+        let expired: Vec<String> = self
+            .kept_preflights
+            .iter()
+            .filter(|e| now.saturating_sub(*e.value()) > KEPT_TTL_SECS)
+            .map(|e| e.key().clone())
+            .collect();
+        for key in expired {
+            self.kept_preflights.remove(&key);
+            Self::drop_kept_torrent(session, &key).await;
         }
     }
 
@@ -551,7 +599,7 @@ impl TorrentManager {
                     Err(_) => {
                         return torrent_error(
                             StatusCode::GATEWAY_TIMEOUT,
-                            "Torrent metadata timeout: no peers responded within 20s",
+                            "Torrent metadata timeout: no peers responded within 10s",
                         );
                     }
                     Ok(Err(e)) => {
@@ -568,12 +616,13 @@ impl TorrentManager {
             }
         };
         self.touch(&key);
+        self.kept_preflights.remove(&key);
 
         match tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized()).await {
             Err(_) => {
                 return torrent_error(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "Torrent metadata timeout: no peers responded within 20s",
+                    "Torrent metadata timeout: no peers responded within 10s",
                 );
             }
             Ok(Err(e)) => {
@@ -687,7 +736,7 @@ impl TorrentManager {
         let mut limited = stream.take(content_len);
         // Stall guard: without peers librqbit waits forever for the first piece; fail fast with
         // 504 (35 s) instead of leaving the player spinning on an empty 206 response.
-        const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
+        const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(16);
         let mut first = vec![0u8; 64 * 1024];
         let first_n = match tokio::time::timeout(FIRST_CHUNK_TIMEOUT, limited.read(&mut first)).await {
             Ok(Ok(n)) => n,
@@ -696,7 +745,7 @@ impl TorrentManager {
                 return torrent_error(StatusCode::BAD_GATEWAY, "Torrent stream read error");
             }
             Err(_) => {
-                warn!("Torrent stream stalled (no peers/data in 12s) for {key}");
+                warn!("Torrent stream stalled (no peers/data in 16s) for {key}");
                 return torrent_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "Torrent has no available peers right now",
@@ -744,6 +793,7 @@ impl TorrentManager {
         let Some(session) = self.session.get() else {
             return 0;
         };
+        self.expire_kept_preflights(&session).await;
         let now = now_unix_secs();
         let entries: Vec<CleanupCandidate> = session.with_torrents(|iter| {
             iter.map(|(_id, handle)| {
@@ -1249,6 +1299,7 @@ mod tests {
             .preflight_magnet(
                 "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=x",
                 Duration::from_millis(200),
+                true,
             )
             .await;
         assert!(!ok);

@@ -315,10 +315,10 @@ impl ProviderHub {
         if !manager.enabled() || !streams.iter().any(|s| s.is_torrent) {
             return streams;
         }
-        const MAX_PROBES: usize = 6;
-        const BUDGET: Duration = Duration::from_millis(8000);
+        const MAX_PROBES: usize = 10;
+        const BUDGET: Duration = Duration::from_millis(10000);
         const SCRAPE_BUDGET: Duration = Duration::from_millis(1600);
-        const PROBE_TIMEOUT: Duration = Duration::from_millis(7500);
+        const PROBE_TIMEOUT: Duration = Duration::from_millis(9500);
         let keys: Vec<Option<String>> = streams.iter().map(Self::torrent_stream_key).collect();
         let mut keep: Vec<bool> = vec![true; streams.len()];
         let mut to_probe: Vec<usize> = Vec::new();
@@ -345,7 +345,7 @@ impl ProviderHub {
         for &i in &to_probe {
             let mgr = Arc::clone(manager);
             let url = streams[i].url.clone();
-            set.spawn(async move { (i, Some(mgr.preflight_magnet(&url, PROBE_TIMEOUT).await)) });
+            set.spawn(async move { (i, Some(mgr.preflight_magnet(&url, PROBE_TIMEOUT, true).await)) });
         }
         for &i in &to_scrape {
             let client = self.api_client.clone();
