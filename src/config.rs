@@ -194,6 +194,8 @@ pub struct AppConfig {
     pub enable_miruro: bool,
     pub miruro_base: String,
     pub tmdb_api_key: Option<String>,
+    /// Ultimate Smart Subs manifest URL (private, contains user credentials). Optional.
+    pub uss_url: Option<String>,
     pub hedge_delay_ms: u64,
     pub stream_cache_ttl_secs: u64,
     pub allow_insecure_test_upstream: bool,
@@ -610,6 +612,7 @@ impl AppConfig {
             .to_string();
 
         let tmdb_api_key = env_non_empty("TMDB_API_KEY").or(file_cfg.tmdb_api_key);
+        let uss_url = env_non_empty("USS_URL");
 
         let hedge_delay_ms = parse_env_u64("HEDGE_DELAY_MS")?
             .or(file_cfg.hedge_delay_ms)
@@ -731,6 +734,7 @@ impl AppConfig {
             enable_miruro,
             miruro_base,
             tmdb_api_key,
+            uss_url,
             hedge_delay_ms,
             stream_cache_ttl_secs,
             allow_insecure_test_upstream,
@@ -820,6 +824,7 @@ impl AppConfig {
             enable_miruro: false,
             miruro_base: "https://miruro.cx".to_string(),
             tmdb_api_key: None,
+            uss_url: None,
             hedge_delay_ms: 250,
             stream_cache_ttl_secs: 3600,
             allow_insecure_test_upstream: true,

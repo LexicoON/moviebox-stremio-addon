@@ -10,4 +10,5 @@ pub mod remote_config;
 pub mod security;
 pub mod server;
 pub mod torrent;
+pub mod watch;
 pub mod tracker_scrape;

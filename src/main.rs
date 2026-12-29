@@ -146,6 +146,16 @@ async fn main() -> Result<()> {
         cache,
         hub,
         proxy,
+        watch: Arc::new(moviebox_stremio_addon::watch::WatchTracker::new()),
+    });
+
+    let watch_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(300));
+        loop {
+            ticker.tick().await;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0); watch_state.watch.prune(now);
+        }
     });
 
     let app = build_router(state);

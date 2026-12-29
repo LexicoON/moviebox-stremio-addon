@@ -74,6 +74,7 @@ fn build_test_app(secret: &str, mut cfg_mut: impl FnMut(&mut AppConfig)) -> (Rou
         cache,
         hub,
         proxy,
+        watch: Arc::new(moviebox_stremio_addon::watch::WatchTracker::new()),
     });
     let router = build_router(Arc::clone(&state));
     (router, state, db_path)
@@ -492,8 +493,17 @@ async fn test_stremio_manifest_auth_caching_prewarm_and_cors() {
     let man_body = r_man.into_body().collect().await.unwrap().to_bytes();
     let man_json: Value = serde_json::from_slice(&man_body).unwrap();
     assert_eq!(man_json["id"], "org.personal.moviebox.stremio");
-    assert!(man_json["description"].as_str().unwrap().contains("Netflix Auto-Failover (bingeGroup)"));
-    assert_eq!(man_json["resources"], serde_json::json!(["stream", "subtitles", "meta"]));
+    assert!(man_json["description"].as_str().unwrap().contains("Fast private addon"));
+    assert_eq!(
+        man_json["resources"],
+        serde_json::json!([
+            "stream",
+            "subtitles",
+            "meta",
+            { "name": "player", "types": ["movie", "series"], "idPrefixes": ["tt"] },
+            { "name": "library", "types": ["movie", "series"], "idPrefixes": ["tt"] }
+        ])
+    );
     assert_eq!(man_json["types"], serde_json::json!(["movie", "series"]));
     assert_eq!(man_json["idPrefixes"], serde_json::json!(["tt"]));
 

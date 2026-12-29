@@ -23,6 +23,8 @@ pub struct AppState {
     pub cache: Arc<CacheStore>,
     pub hub: Arc<ProviderHub>,
     pub proxy: Arc<ProxyManager>,
+    /// Watch state from Nuvio tracking events (player/library).
+    pub watch: Arc<crate::watch::WatchTracker>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,7 +34,7 @@ pub struct StremioManifest {
     pub version: String,
     pub name: String,
     pub description: String,
-    pub resources: Vec<String>,
+    pub resources: Vec<serde_json::Value>,
     pub types: Vec<String>,
     pub id_prefixes: Vec<String>,
     pub catalogs: Vec<serde_json::Value>,
@@ -71,6 +73,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/{secret}/subtitles/{media_type}/{id}/{extra}",
             get(get_subtitles_with_extra),
+        )
+        .route(
+            "/{secret}/player/{media_type}/{id}/{extra}",
+            get(player_event_handler),
+        )
+        .route(
+            "/{secret}/library/{media_type}/{id}/{extra}",
+            get(library_event_handler),
         )
         .route("/{secret}/health", get(get_health))
         .route(
@@ -139,9 +149,15 @@ async fn get_manifest(
         id: "org.personal.moviebox.stremio".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         name: "MovieBox Private Debrid".to_string(),
-        description: "⚡ The Fastest English-First Addon | Sub-Second Lookups | Netflix Auto-Failover (bingeGroup) | God-Tier Anime & Movie Matrix | Auto-Healing Domains"
+        description: "⚡ Fast private addon | Sub-second cached lookups | Auto-failover bingeGroup | Smarter cache cleanup from Nuvio playback/library events (state stays on this server) | USS subtitle sync"
             .to_string(),
-        resources: vec!["stream".to_string(), "subtitles".to_string(), "meta".to_string()],
+        resources: vec![
+            serde_json::json!("stream"),
+            serde_json::json!("subtitles"),
+            serde_json::json!("meta"),
+            serde_json::json!({ "name": "player", "types": ["movie", "series"], "idPrefixes": ["tt"] }),
+            serde_json::json!({ "name": "library", "types": ["movie", "series"], "idPrefixes": ["tt"] }),
+        ],
         types: vec!["movie".to_string(), "series".to_string()],
         id_prefixes: vec!["tt".to_string()],
         catalogs: vec![],
@@ -243,16 +259,16 @@ async fn get_subtitles(
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     verify_secret_path(&secret, &state)?;
-    resolve_subtitles_inner(&state, &media_type, &raw_id, &headers).await
+    resolve_subtitles_inner(&state, &media_type, &raw_id, &headers, None).await
 }
 
 async fn get_subtitles_with_extra(
     State(state): State<Arc<AppState>>,
-    Path((secret, media_type, raw_id, _extra)): Path<(String, String, String, String)>,
+    Path((secret, media_type, raw_id, extra)): Path<(String, String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     verify_secret_path(&secret, &state)?;
-    resolve_subtitles_inner(&state, &media_type, &raw_id, &headers).await
+    resolve_subtitles_inner(&state, &media_type, &raw_id, &headers, Some(&extra)).await
 }
 
 async fn resolve_subtitles_inner(
@@ -260,20 +276,226 @@ async fn resolve_subtitles_inner(
     media_type: &str,
     raw_id: &str,
     headers: &HeaderMap,
+    extra: Option<&str>,
 ) -> Result<Response, StatusCode> {
     let Ok(content) = StremioContentId::parse(media_type, raw_id) else {
         return Ok(Json(SubtitlesResponse { subtitles: vec![] }).into_response());
     };
     let base_url = infer_public_base(headers, state.config.public_base_url.as_deref());
-    match state.hub.resolve_subtitles_for_stremio(&content, &base_url).await {
-        Ok(subtitles) => Ok((
-            StatusCode::OK,
-            [(header::CACHE_CONTROL, "public, max-age=300")],
-            Json(SubtitlesResponse { subtitles }),
-        )
-            .into_response()),
-        Err(_) => Ok(Json(SubtitlesResponse { subtitles: vec![] }).into_response()),
+    let video_key = content.cache_key();
+    // Our own subtitles and USS are resolved concurrently to stay inside Nuvio's 10s budget.
+    let (uss_subs, hub_res) = tokio::join!(
+        fetch_uss_subtitles(state, media_type, &video_key, extra),
+        state.hub.resolve_subtitles_for_stremio(&content, &base_url),
+    );
+    let mut merged: Vec<serde_json::Value> = Vec::new();
+    // USS (synced/aligned) first, then our provider subtitles as fallback.
+    merged.extend(uss_subs);
+    if let Ok(subs) = hub_res {
+        for sub in subs {
+            merged.push(serde_json::json!({ "id": sub.id, "url": sub.url, "lang": sub.lang }));
+        }
     }
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(serde_json::json!({ "subtitles": merged })),
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// USS (Ultimate Smart Subs) integration: subtitles proxy + player event forward
+// ---------------------------------------------------------------------------
+
+fn uss_api_base(state: &AppState) -> Option<String> {
+    let raw = state.config.uss_url.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    let base = trimmed.strip_suffix("/manifest.json").unwrap_or(trimmed);
+    Some(base.to_string())
+}
+
+/// Percent-encode a path/query fragment. When `keep_separators` is true the characters that
+/// Nuvio uses to separate extras (`&`, `=`, `,`, ...) are preserved.
+fn pct_encode(s: &str, keep_separators: bool) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (keep_separators && matches!(b, b'&' | b'=' | b',' | b':' | b';' | b'+' | b'(' | b')' | b'!' | b'*' | b'$' | b'\'' | b'@'));
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_event_extra(extra: &str) -> std::collections::HashMap<String, String> {
+    let cleaned = extra.trim_end_matches(".json");
+    cleaned
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+fn hash_key(s: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+async fn fetch_uss_subtitles(
+    state: &AppState,
+    media_type: &str,
+    video_key: &str,
+    extra: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let Some(base) = uss_api_base(state) else {
+        return Vec::new();
+    };
+    let extra_clean = extra.map(|e| e.trim_end_matches(".json")).filter(|e| !e.is_empty());
+    let cache_key = format!("uss:subs:{}:{}:{}", media_type, video_key, hash_key(extra_clean.unwrap_or("")));
+    if let Some(raw) = state.cache.get_kv(&cache_key) {
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            return arr;
+        }
+    }
+    let id_enc = pct_encode(video_key, false);
+    let url = match extra_clean {
+        Some(e) => format!("{base}/subtitles/{media_type}/{id_enc}/{}.json", pct_encode(e, true)),
+        None => format!("{base}/subtitles/{media_type}/{id_enc}.json"),
+    };
+    let req = state
+        .hub
+        .api_client
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0")
+        .timeout(std::time::Duration::from_secs(6))
+        .send();
+    match tokio::time::timeout(std::time::Duration::from_secs(7), req).await {
+        Ok(Ok(resp)) if resp.status().is_success() => {
+            if let Ok(text) = resp.text().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(arr) = v.get("subtitles").and_then(|x| x.as_array()) {
+                        let arr = arr.clone();
+                        if let Ok(serialized) = serde_json::to_string(&arr) {
+                            state.cache.put_kv(&cache_key, &serialized, 600);
+                        }
+                        return arr;
+                    }
+                }
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+async fn forward_player_to_uss(state: &AppState, media_type: &str, id: &str, action: &str, cur_ms: u64, dur_ms: u64) {
+    let Some(base) = uss_api_base(state) else {
+        return;
+    };
+    let url = format!(
+        "{base}/player/{}/{}/action={}&currentTime={}&duration={}.json",
+        pct_encode(media_type, true),
+        pct_encode(id, false),
+        pct_encode(action, true),
+        cur_ms,
+        dur_ms
+    );
+    let req = state
+        .hub
+        .api_client
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0")
+        .timeout(std::time::Duration::from_secs(5))
+        .send();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(6), req).await;
+}
+
+fn apply_purge(state: &AppState, media_type: &str, video_id: &str, ctx: &str, now: u64) {
+    use crate::watch::{PurgeScope, WatchTracker};
+    let Some(scope) = state.watch.decide_purge(media_type, video_id, ctx, now) else {
+        return;
+    };
+    match scope {
+        PurgeScope::Video => {
+            state.cache.purge_streams_matching(video_id, None);
+            info!("watch: cache purgada para {video_id} ({ctx})");
+        }
+        PurgeScope::Series => {
+            let title = WatchTracker::title_of(media_type, video_id);
+            let prefix = format!("{title}:");
+            state.cache.purge_streams_matching(&title, Some(&prefix));
+            info!("watch: cache purgada para la serie {title} ({ctx})");
+        }
+    }
+}
+
+async fn player_event_handler(
+    State(state): State<Arc<AppState>>,
+    Path((secret, media_type, id, extra)): Path<(String, String, String, String)>,
+) -> Result<Response, StatusCode> {
+    verify_secret_path(&secret, &state)?;
+    let params = parse_event_extra(&extra);
+    let action = params.get("action").cloned().unwrap_or_else(|| "start".to_string());
+    let cur_ms = params.get("currentTime").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0).max(0.0) as u64;
+    let dur_ms = params.get("duration").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0).max(0.0) as u64;
+    let now = crate::security::now_unix_secs();
+    state.watch.on_player(&media_type, &id, &action, cur_ms, dur_ms, now);
+    // Prewarm the next episode once playback passes 80%.
+    if media_type == "series"
+        && dur_ms > 0
+        && cur_ms.saturating_mul(10) >= dur_ms.saturating_mul(8)
+        && state.watch.take_prewarm_slot(&id, now)
+    {
+        if let Ok(content) = StremioContentId::parse(&media_type, &id) {
+            if let Some(next) = content.next_episode() {
+                state.hub.trigger_next_episode_prewarm(next);
+            }
+        }
+    }
+    if action == "stop" {
+        apply_purge(&state, &media_type, &id, "stop", now);
+    }
+    forward_player_to_uss(&state, &media_type, &id, &action, cur_ms, dur_ms).await;
+    Ok((StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({}))).into_response())
+}
+
+async fn library_event_handler(
+    State(state): State<Arc<AppState>>,
+    Path((secret, media_type, id, extra)): Path<(String, String, String, String)>,
+) -> Result<Response, StatusCode> {
+    verify_secret_path(&secret, &state)?;
+    let params = parse_event_extra(&extra);
+    let action = params.get("action").cloned().unwrap_or_default();
+    let video_ids: Vec<String> = params
+        .get("videoId")
+        .map(|v| v.split(',').filter(|s| !s.is_empty()).map(|s| s.trim().to_string()).collect())
+        .unwrap_or_default();
+    let now = crate::security::now_unix_secs();
+    state.watch.on_library(&media_type, &id, &action, &video_ids, now);
+    match action.as_str() {
+        "libraryRemove" => apply_purge(&state, &media_type, &id, "libraryRemove", now),
+        "watched" => {
+            if video_ids.is_empty() {
+                apply_purge(&state, &media_type, &id, "watched", now);
+            } else {
+                for vid in &video_ids {
+                    apply_purge(&state, "series", vid, "watched", now);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok((StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({}))).into_response())
 }
 
 async fn get_health(
@@ -319,6 +541,7 @@ async fn get_health(
         "fourkhdhubHosts": fkh_hosts,
         "aniwatchHosts": aniwatch_hosts,
         "consumetHosts": consumet_hosts,
+        "watch": state.watch.snapshot(),
     }))
     .into_response())
 }

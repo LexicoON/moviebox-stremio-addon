@@ -453,6 +453,29 @@ impl CacheStore {
         StreamCacheLookup::Miss
     }
 
+    /// Drop cached stream bundles for a video (exact) and/or a series prefix (all episodes).
+    pub fn purge_streams_matching(&self, exact: &str, prefix: Option<&str>) {
+        self.stream_ram.retain(|k, _| {
+            if k == exact {
+                return false;
+            }
+            if let Some(p) = prefix {
+                if k.starts_with(p) {
+                    return false;
+                }
+            }
+            true
+        });
+        self.stream_lru.lock().unwrap().clear();
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM stream_cache WHERE cache_key = ?1", [exact]);
+            if let Some(p) = prefix {
+                let like = format!("{p}%");
+                let _ = conn.execute("DELETE FROM stream_cache WHERE cache_key LIKE ?1", [like]);
+            }
+        }
+    }
+
     pub fn put_streams(&self, bundle: &CachedStreamBundle) {
         let now = now_unix_secs();
         let ram_exp = now

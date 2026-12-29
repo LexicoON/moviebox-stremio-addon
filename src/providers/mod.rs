@@ -315,6 +315,10 @@ impl ProviderHub {
         if !manager.enabled() || !streams.iter().any(|s| s.is_torrent) {
             return streams;
         }
+        if crate::watch::ACTIVE_PLAYERS.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
+            info!("preflight: omitido mientras hay 2+ reproducciones activas");
+            return streams;
+        }
         const MAX_PROBES: usize = 10;
         const BUDGET: Duration = Duration::from_millis(10000);
         const SCRAPE_BUDGET: Duration = Duration::from_millis(1600);
